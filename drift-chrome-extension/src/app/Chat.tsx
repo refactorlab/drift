@@ -50,11 +50,13 @@ export function Chat({
   onOpenSettings,
   onOpenContext,
   onOpenPipeline,
+  onOpenPlayground,
 }: {
   settings: Settings;
   onOpenSettings: () => void;
   onOpenContext: () => void;
   onOpenPipeline: () => void;
+  onOpenPlayground: () => void;
 }) {
   // The conversation is bound to a PR url so persistence is always atomic.
   const [chat, setChat] = useState<{ url: string | null; messages: ChatMessage[] }>({
@@ -784,6 +786,9 @@ export function Chat({
           onClick={onOpenPipeline}
         >
           ⚡
+        </button>
+        <button className="iconbtn" title="Playground — on-device tools (text to speech)" onClick={onOpenPlayground}>
+          🔊
         </button>
         <button className="iconbtn" title="Settings" onClick={onOpenSettings}>
           ⚙

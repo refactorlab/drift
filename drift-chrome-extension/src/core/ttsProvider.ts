@@ -45,6 +45,10 @@ export type SynthRequest = {
   /** Kokoro voice name; falls back to af_heart when unknown. */
   voice?: string;
   speed?: number;
+  /** Keep long digit runs verbatim instead of collapsing them to "number" — set
+   *  by the Playground document reader so real numbers are spoken. Passed through
+   *  to prepareForTts. Default false (action parity for the spoken summary). */
+  preserveNumbers?: boolean;
   onProgress?: (message: string) => void;
   signal?: AbortSignal;
 };
@@ -121,7 +125,7 @@ export class KokoroWasmTtsProvider implements TtsProvider {
 
   async synthesize(req: SynthRequest): Promise<SynthResult> {
     if (req.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const spoken = prepareForTts(req.text);
+    const spoken = prepareForTts(req.text, undefined, { preserveNumbers: req.preserveNumbers });
     if (!spoken.trim()) throw new Error('nothing to speak after sanitising the briefing');
 
     const { voice, sid } = voiceToSid(req.voice);

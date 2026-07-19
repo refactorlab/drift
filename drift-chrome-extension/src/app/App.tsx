@@ -10,10 +10,11 @@ import { Chat } from './Chat';
 import { Settings } from './Settings';
 import { Context } from './Context';
 import { LivePipelineRun } from './LivePipelineRun';
+import { Playground } from './Playground';
 import '../ui/theme.css';
 import './app.css';
 
-type View = 'chat' | 'settings' | 'context' | 'pipeline';
+type View = 'chat' | 'settings' | 'context' | 'pipeline' | 'playground';
 
 export function App() {
   const { ready, auth, settings } = useStore();
@@ -78,12 +79,16 @@ export function App() {
   if (view === 'pipeline') {
     return <LivePipelineRun onBack={() => setView('chat')} />;
   }
+  if (view === 'playground') {
+    return <Playground onBack={() => setView('chat')} />;
+  }
   return (
     <Chat
       settings={settings}
       onOpenSettings={() => setView('settings')}
       onOpenContext={() => setView('context')}
       onOpenPipeline={() => setView('pipeline')}
+      onOpenPlayground={() => setView('playground')}
     />
   );
 }
