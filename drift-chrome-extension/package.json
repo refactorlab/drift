@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@bjorn3/browser_wasi_shim": "^0.4.2",
+    "@breezystack/lamejs": "^1.2.7",
     "@google/genai": "^2.8.0",
     "@mlc-ai/web-llm": "^0.2.84",
     "fflate": "^0.8.3",
@@ -31,7 +32,8 @@
     "marked": "^14.1.4",
     "mermaid": "^11.15.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "sentence-splitter": "^5.0.1"
   },
   "devDependencies": {
     "@crxjs/vite-plugin": "^2.6.1",

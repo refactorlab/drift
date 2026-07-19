@@ -956,6 +956,26 @@ extension-cws-exchange: ## Exchange an OAuth CODE → CWS refresh token (writes 
 	@printf "$(BLUE)▶$(RESET) Chrome Web Store: exchanging OAuth code for a refresh token\n"
 	@CODE='$(CODE)' CWS_REDIRECT_URI='$(CWS_REDIRECT_URI)' bash drift-chrome-extension/scripts/cws-exchange.sh
 
+### Markdown → JSON sections (RAG chunker)
+
+# `make generate-markdown-sections "path/to/file.md" [TOKENS=500]` — split a large
+# markdown file into a JSON array of ≤TOKENS-token sections (heading breadcrumbs +
+# source lines), written next to the input as `<name>.sections.json`. The trailing
+# path is captured as a goal and swallowed by a scoped catch-all (same trick as
+# audio-tts) so a path WITH SPACES works. For a path containing ':' or other
+# Make-meta chars, use the MD="path" form instead, which skips goal parsing.
+ifneq (,$(filter generate-markdown-sections,$(MAKECMDGOALS)))
+GENERATE_MD_SECTIONS_WORDS := $(filter-out generate-markdown-sections,$(MAKECMDGOALS))
+%:
+	@:
+endif
+
+.PHONY: generate-markdown-sections
+generate-markdown-sections: ## Split a markdown file into ≤500-token JSON sections. Usage: make generate-markdown-sections "path/to/file.md" [TOKENS=500]
+	@printf "$(BLUE)▶$(RESET) markdown → JSON sections (≤$(or $(TOKENS),500) tokens each)\n"
+	@bun run drift-chrome-extension/scripts/sectionize.ts "$(or $(MD),$(GENERATE_MD_SECTIONS_WORDS))" $(or $(TOKENS),500)
+	@printf "$(GREEN)✓$(RESET) sections JSON written next to the input\n"
+
 collect-pr-reviews: ## Collect valuable PR review comments → research/pr-review-research/prs (no token, rate-limit-aware, UNLIMITED importance-ranked repo discovery). Usage: make collect-pr-reviews [LIMIT=50000] [MAX_REPOS=50000] [RUNTIME=0] [MIN_STARS=2000] [MIN_FORKS=200] [REPO_LANG=rust] [MIN_COMMENTS=15] [MIN_REACTIONS=0] [REPOS=a/b,c/d]
 	@printf "$(BLUE)▶$(RESET) Collecting valuable PR review comments (no token; waits out rate limits; LIMIT=$(or $(LIMIT),∞) MAX_REPOS=$(or $(MAX_REPOS),∞) RUNTIME=$(or $(RUNTIME),60)m)\n"
 	@MAX_PRS='$(LIMIT)' MAX_REPOS='$(MAX_REPOS)' RUNTIME_MIN='$(RUNTIME)' MIN_STARS='$(MIN_STARS)' MIN_FORKS='$(MIN_FORKS)' REPO_LANG='$(REPO_LANG)' PER_REPO='$(PER_REPO)' MIN_COMMENTS='$(MIN_COMMENTS)' MIN_REACTIONS='$(MIN_REACTIONS)' TOP_COMMENTS='$(TOP_COMMENTS)' SINCE='$(SINCE)' ACTIVE_SINCE='$(ACTIVE_SINCE)' REPOS='$(REPOS)' bun run research/pr-review-research/collect.ts
