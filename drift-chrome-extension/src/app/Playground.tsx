@@ -25,8 +25,9 @@ import {
 } from '../core/ttsBatch';
 import { getSettings, patchSettings } from '../state/settings';
 import { saveTextFile } from '../core/saveFile';
+import { PresentationTool } from './presentation/PresentationTool';
 
-type Tool = 'tts';
+type Tool = 'tts' | 'presentation';
 type Status = 'idle' | 'model' | 'working' | 'done' | 'error';
 
 type Result = {
@@ -71,7 +72,7 @@ function fmtBytes(n: number): string {
 }
 
 export function Playground({ onBack }: { onBack: () => void }) {
-  const [tool] = useState<Tool>('tts');
+  const [tool, setTool] = useState<Tool>('tts');
 
   return (
     <div className="drift-app drift-root">
@@ -84,12 +85,26 @@ export function Playground({ onBack }: { onBack: () => void }) {
 
       <div className="pg">
         <div className="pg-tabs" role="tablist">
-          <button className={`pg-tab ${tool === 'tts' ? 'active' : ''}`} role="tab" aria-selected={tool === 'tts'}>
+          <button
+            className={`pg-tab ${tool === 'tts' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={tool === 'tts'}
+            onClick={() => setTool('tts')}
+          >
             🔊 Text to Speech
+          </button>
+          <button
+            className={`pg-tab ${tool === 'presentation' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={tool === 'presentation'}
+            onClick={() => setTool('presentation')}
+          >
+            🎬 Generate Presentation
           </button>
         </div>
 
         {tool === 'tts' && <TextToSpeech />}
+        {tool === 'presentation' && <PresentationTool />}
       </div>
     </div>
   );

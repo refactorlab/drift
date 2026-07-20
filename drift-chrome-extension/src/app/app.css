@@ -2227,6 +2227,10 @@ html[data-theme='dark'] body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* Explicit: with only overflow-y set, overflow-x computes to `auto`, so a
+     single wide child would add a horizontal scrollbar and steal height. */
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
 }
@@ -2498,4 +2502,617 @@ html[data-theme='dark'] body {
 .pg-estimate-mode {
   font-weight: 600;
   color: var(--drift-fg);
+}
+
+/* ── Playground · Generate Presentation ──────────────────────────────────
+   The deck studio: a 16:9 canvas stage, a duration-weighted slide strip, and
+   two editor panels (whole-deck theme / this-slide overrides). Everything
+   below is prefixed `pv-` so it never collides with the `pg-` tool chrome it
+   sits inside. */
+
+.pv-studio {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+/* Stage — the canvas is authored at 1280×720 and scaled to fit the panel, so
+   the preview is a true-to-pixel miniature of the exported video. */
+.pv-canvas-wrap {
+  width: 100%;
+  /* Height budget first: 16/9 of 38vh is the widest the stage may be, so the
+     preview stays a preview and the controls under it stay reachable. */
+  max-width: calc(38vh * 16 / 9);
+  margin: 0 auto;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--drift-border);
+  background: #000;
+  flex: none;
+}
+.pv-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pv-transport {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pv-play {
+  min-width: 96px;
+}
+.pv-scrub {
+  flex: 1;
+  min-width: 60px;
+}
+.pv-time {
+  font: 600 11.5px/1 var(--drift-font-mono, ui-monospace, monospace);
+  color: var(--drift-fg-muted);
+  white-space: nowrap;
+}
+
+/* Slide strip — each chip's width tracks its real on-screen duration, so the
+   strip reads as a timeline rather than a uniform filmstrip. */
+.pv-strip {
+  display: flex;
+  gap: 3px;
+  align-items: stretch;
+  min-height: 30px;
+}
+.pv-chip {
+  flex-basis: 0;
+  min-width: 16px;
+  appearance: none;
+  border: 1px solid var(--drift-border);
+  border-radius: 6px;
+  background: var(--drift-bg-subtle, rgba(127, 127, 127, 0.08));
+  color: var(--drift-fg-muted);
+  font: 600 10.5px/1 var(--drift-font);
+  cursor: pointer;
+  padding: 0 2px;
+  overflow: hidden;
+  transition: background 0.12s, border-color 0.12s;
+}
+.pv-chip:hover {
+  border-color: var(--drift-accent);
+}
+.pv-chip.active {
+  background: var(--drift-accent);
+  border-color: var(--drift-accent);
+  color: #fff;
+}
+/* A slide with no narration of its own — it borrowed its time from a neighbour. */
+.pv-chip.silent {
+  border-style: dashed;
+  opacity: 0.72;
+}
+.pv-chip-n {
+  pointer-events: none;
+}
+
+
+/* Editor panels */
+.pv-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px;
+  border: 1px solid var(--drift-border);
+  border-radius: 10px;
+}
+.pv-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pv-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font: 600 12px/1 var(--drift-font);
+  color: var(--drift-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.pv-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.pv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--drift-fg-muted);
+}
+.pv-field.wide {
+  width: 100%;
+}
+.pv-field input[type='color'] {
+  width: 46px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--drift-border);
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+.pv-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border: 1px solid var(--drift-border);
+  border-radius: 7px;
+  background: var(--drift-bg);
+  color: var(--drift-fg);
+  font: 400 12.5px/1.4 var(--drift-font);
+}
+.pv-input:focus {
+  outline: none;
+  border-color: var(--drift-accent);
+}
+.pv-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--drift-fg);
+  line-height: 1.45;
+  cursor: pointer;
+}
+.pv-check input {
+  margin-top: 2px;
+  flex: none;
+}
+.pv-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--drift-fg-muted);
+}
+.pv-note-inline {
+  font-style: normal;
+  color: var(--drift-fg-muted);
+}
+.pv-reset {
+  flex: none;
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+/* Theme presets */
+.pv-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+}
+.pv-preset {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--drift-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--drift-fg-muted);
+  font: 500 10.5px/1.2 var(--drift-font);
+  cursor: pointer;
+  text-align: left;
+}
+.pv-preset.active {
+  border-color: var(--drift-accent);
+  color: var(--drift-fg);
+}
+.pv-preset-swatch {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1.5px solid;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.pv-preset-swatch > span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.pv-preset-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Logo drop / paste target */
+.pv-logo-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 64px;
+  padding: 8px;
+  border: 1px dashed var(--drift-border);
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: center;
+}
+.pv-logo-drop:hover,
+.pv-logo-drop:focus-visible {
+  border-color: var(--drift-accent);
+  outline: none;
+}
+.pv-logo-hint {
+  font-size: 11.5px;
+  color: var(--drift-fg-muted);
+}
+.pv-logo-preview {
+  max-height: 48px;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+/* Slide editor header */
+.pv-slide-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pv-slide-time {
+  font: 600 10.5px/1 var(--drift-font-mono, ui-monospace, monospace);
+  color: var(--drift-fg-muted);
+}
+.pv-crumb {
+  font-size: 11px;
+  color: var(--drift-fg-muted);
+  line-height: 1.4;
+}
+.pv-badge {
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--drift-border);
+  font: 600 9.5px/1.4 var(--drift-font);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--drift-fg-muted);
+}
+.pv-badge.ai {
+  border-color: var(--drift-accent);
+  color: var(--drift-accent);
+}
+.pv-badge.pinned {
+  border-color: var(--drift-accent);
+  color: var(--drift-accent);
+}
+.pv-badge.warn {
+  border-color: #d97706;
+  color: #d97706;
+}
+
+.pv-bullet-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.pv-bullet-row .pv-input {
+  flex: 1;
+}
+
+.pv-source {
+  margin: 0;
+  padding: 9px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--drift-border);
+  border-radius: 8px;
+  background: var(--drift-bg-subtle, rgba(127, 127, 127, 0.06));
+  font: 400 11px/1.5 var(--drift-font-mono, ui-monospace, monospace);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pv-export {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--drift-border);
+}
+
+
+/* Up-front cost warning (a long document means a long real-time export). */
+.pv-warn {
+  padding: 9px 11px;
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.08);
+  color: var(--drift-fg);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* ── Design Studio modal ─────────────────────────────────────────────────
+   The side panel is narrow, so the modal is effectively full-bleed with its
+   own scroll region — a centred dialog with margins would waste the little
+   width there is. Header, scope, preview and footer stay pinned; only the
+   control body scrolls, so Apply/Cancel are always reachable. */
+
+.pv-design-open {
+  margin-top: 2px;
+}
+
+.pv-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 12px;
+}
+.pv-modal {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 560px;
+  max-height: 100%;
+  background: var(--drift-bg);
+  border: 1px solid var(--drift-border);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+.pv-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--drift-border);
+  flex: none;
+}
+.pv-modal-head h3 {
+  margin: 0;
+  font: 700 14px/1 var(--drift-font);
+  color: var(--drift-fg);
+}
+
+.pv-scope {
+  padding: 10px 14px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+
+.pv-modal-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px 12px;
+  border-bottom: 1px solid var(--drift-border);
+  flex: none;
+}
+
+.pv-modal-tabs {
+  padding: 8px 10px 0;
+  flex: none;
+}
+
+.pv-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pv-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--drift-border);
+  flex: none;
+}
+.pv-modal-foot .btn {
+  min-width: 96px;
+}
+
+/* Thumbnails — every option is a real render of the user's own slide. */
+.pv-thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 10px;
+}
+.pv-thumb {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+}
+.pv-thumb.interactive {
+  cursor: pointer;
+}
+.pv-thumb-canvas {
+  display: block;
+  border-radius: 8px;
+  border: 2px solid transparent;
+  outline: 1px solid var(--drift-border);
+  outline-offset: -1px;
+  transition: border-color 0.12s;
+}
+.pv-thumb.interactive:hover .pv-thumb-canvas {
+  border-color: var(--drift-fg-muted);
+}
+.pv-thumb.selected .pv-thumb-canvas {
+  border-color: var(--drift-accent);
+}
+.pv-thumb-label {
+  font: 500 10.5px/1.25 var(--drift-font);
+  color: var(--drift-fg-muted);
+}
+.pv-thumb.selected .pv-thumb-label {
+  color: var(--drift-fg);
+  font-weight: 600;
+}
+
+/* Option chips (transitions and other non-visual choices). */
+.pv-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pv-optchip {
+  appearance: none;
+  padding: 6px 11px;
+  border: 1px solid var(--drift-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--drift-fg-muted);
+  font: 500 11.5px/1 var(--drift-font);
+  cursor: pointer;
+}
+.pv-optchip:hover {
+  border-color: var(--drift-fg-muted);
+}
+.pv-optchip.selected {
+  border-color: var(--drift-accent);
+  background: var(--drift-accent);
+  color: #fff;
+}
+
+/* ── Presentation studio · responsive sizing ─────────────────────────────
+   The side panel is a tall, narrow, RESIZABLE viewport — it can be 320px or
+   900px wide and any height. These rules keep the studio usable across that
+   whole range rather than assuming one size. */
+
+/* Primary actions span the panel. `.btn.block` caps at 300px, which is right
+   for a form button but leaves the studio's main actions stranded at the left
+   edge of a wide panel while the content beside them is full-bleed. */
+.pv-design-open,
+.pv-export .pg-generate {
+  max-width: none;
+}
+
+/* Downloads: an even auto-fitting grid. As flex items with `flex: 1` they
+   wrapped 3-then-1, leaving the last button stretched alone on its own row. */
+.pv-export .pg-result-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+.pv-export .pg-download {
+  min-width: 0; /* let a grid cell shrink instead of forcing an overflow */
+  white-space: nowrap;
+}
+
+/* Long titles/filenames must never widen the panel and trigger a sideways
+   scroll — wrap them instead. */
+.pv-panel,
+.pv-studio {
+  min-width: 0;
+}
+.pv-input,
+.pv-source {
+  max-width: 100%;
+}
+
+/* Short viewports (a side panel docked in a small window): give the stage even
+   less room so the transport and export stay on screen. */
+@media (max-height: 700px) {
+  .pv-canvas-wrap {
+    max-width: calc(30vh * 16 / 9);
+  }
+  .pv-strip {
+    min-height: 24px;
+  }
+}
+
+/* Narrow viewports: stack the paired controls rather than squeezing them. */
+@media (max-width: 380px) {
+  .pv-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pv-export .pg-result-actions {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* Collapsed setup summary — one line standing in for the whole build form once
+   a deck exists, so the studio owns the panel instead of starting 400px down. */
+.pv-setup-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--drift-border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--drift-fg-muted);
+  font: 500 12px/1.3 var(--drift-font);
+  cursor: pointer;
+  text-align: left;
+}
+.pv-setup-summary:hover {
+  border-color: var(--drift-accent);
+}
+.pv-setup-icon {
+  flex: none;
+}
+.pv-setup-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pv-setup-change {
+  flex: none;
+  font-weight: 600;
+  color: var(--drift-accent);
+}
+
+/* Keep the tool tabs reachable while the panel scrolls — losing the way back to
+   Text to Speech behind a long studio is its own kind of trap. */
+.pg-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--drift-bg);
+}
+
+/* Pending-changes indicator in the design modal footer. */
+.pv-modal-foot {
+  align-items: center;
+}
+.pv-dirty {
+  flex: 1;
+  min-width: 0;
+  font: 600 11px/1.3 var(--drift-font);
+  color: var(--drift-fg-muted);
+  opacity: 0.7;
+}
+.pv-dirty.on {
+  color: var(--drift-accent);
+  opacity: 1;
 }
