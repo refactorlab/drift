@@ -1,0 +1,295 @@
+import { describe, it, expect, vi } from 'vitest';
+import { buildPresentation, overallFraction, toDeckJson, toFullJson } from './buildPresentation';
+import { DEFAULT_THEME } from './slideTheme';
+import { IconLibrary, type FetchLike } from './slideIcons';
+import {
+  splitIntoBatches,
+  splitIntoBatchesBySentences,
+  DEFAULT_BATCH_CHARS,
+  DEFAULT_BATCH_TOKENS,
+} from './ttsBatch';
+import { encodeWavFromFloat32, KOKORO_SAMPLE_RATE } from './wav';
+import type { TtsProvider, SynthRequest } from './ttsProvider';
+
+const MD = `# Getting Started
+
+Drift reviews pull requests on device. Nothing leaves your machine.
+
+# Architecture
+
+- The scanner compiles to WebAssembly.
+- The brain runs on WebGPU.
+- The voice runs through Kokoro.
+
+# Roadmap
+
+Narrated video export ships next.
+`;
+
+/** A TTS provider that returns silence proportional to the text length, so the
+ *  transcript carries realistic per-segment durations without a real model. */
+function fakeTts(): TtsProvider {
+  return {
+    id: 'fake',
+    label: 'Fake TTS',
+    async isAvailable() {
+      return true;
+    },
+    async synthesize(req: SynthRequest) {
+      const samples = new Float32Array(Math.max(1, Math.round(req.text.length * 0.02 * KOKORO_SAMPLE_RATE)));
+      return {
+        wav: encodeWavFromFloat32(samples, KOKORO_SAMPLE_RATE),
+        durationSeconds: samples.length / KOKORO_SAMPLE_RATE,
+        sampleRate: KOKORO_SAMPLE_RATE,
+        voice: req.voice ?? 'af_heart',
+        spoken: req.text,
+      };
+    },
+  };
+}
+
+/** An icon library backed by a fake Iconify that resolves everything. */
+function fakeIcons() {
+  const fetchImpl: FetchLike = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => '<svg stroke="currentColor"></svg>',
+    json: async () => ({ icons: ['lucide:circle'] }),
+  });
+  return new IconLibrary({ fetchImpl });
+}
+
+describe('overallFraction', () => {
+  it('is 0 at the start and 1 at the end', () => {
+    expect(overallFraction('sections', 0)).toBe(0);
+    expect(overallFraction('timing', 1)).toBeCloseTo(1, 6);
+  });
+
+  it('advances monotonically across stages', () => {
+    const points = [
+      overallFraction('sections', 1),
+      overallFraction('slides', 0.5),
+      overallFraction('icons', 1),
+      overallFraction('audio', 0.5),
+      overallFraction('timing', 0.5),
+    ];
+    for (let i = 1; i < points.length; i++) expect(points[i]).toBeGreaterThan(points[i - 1]);
+  });
+
+  it('clamps an out-of-range local fraction', () => {
+    expect(overallFraction('slides', 5)).toBeLessThanOrEqual(1);
+    expect(overallFraction('slides', -5)).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('buildPresentation', () => {
+  it('produces one timed slide per section, gapless over the whole narration', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+
+    expect(build.slides.length).toBe(build.sections.length);
+    expect(build.slides[0].start).toBe(0);
+    expect(build.slides[build.slides.length - 1].end).toBeCloseTo(build.durationSeconds, 2);
+    for (let i = 1; i < build.slides.length; i++) {
+      expect(build.slides[i].start).toBe(build.slides[i - 1].end);
+    }
+  });
+
+  it('synthesises the SECTION JOIN, not the raw markdown — the timing precondition', async () => {
+    const provider = fakeTts();
+    const spy = vi.spyOn(provider, 'synthesize');
+    const build = await buildPresentation({ markdown: MD, ttsProvider: provider, iconLibrary: fakeIcons() });
+
+    expect(build.speechSource).toBe(build.sections.map((s) => s.text).join(''));
+    // And the transcript's verbatim slices tile exactly that string.
+    expect(build.transcript.map((t) => t.raw).join('')).toBe(build.speechSource);
+    expect(spy).toHaveBeenCalled();
+  });
+
+  it('builds deterministically with no brain at all', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+    expect(build.slides.every((s) => !s.fromBrain)).toBe(true);
+    expect(build.slides.every((s) => s.bullets.length > 0)).toBe(true);
+  });
+
+  it('uses the brain when one is supplied', async () => {
+    const brain = {
+      complete: vi
+        .fn()
+        .mockResolvedValue('{"title":"Brainy","headline":"H","bullets":["b"],"iconKeywords":["star"],"layout":"minimal-hero"}'),
+      generate: async () => '',
+      interrupt() {},
+      free() {},
+    };
+    const build = await buildPresentation({
+      markdown: MD,
+      ttsProvider: fakeTts(),
+      iconLibrary: fakeIcons(),
+      brain: brain as never,
+    });
+    expect(build.slides.every((s) => s.title === 'Brainy')).toBe(true);
+    expect(brain.complete).toHaveBeenCalledTimes(build.sections.length);
+  });
+
+  it('resolves every icon BEFORE returning, so no frame waits on the network', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+    const needed = new Set(build.slides.flatMap((s) => s.iconKeywords).map((k) => k.toLowerCase().split(/\s+/)[0]));
+    for (const kw of needed) expect(build.icons.has(kw)).toBe(true);
+  });
+
+  it('can skip icons entirely', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    expect(build.icons.size).toBe(0);
+    expect(build.slides.length).toBeGreaterThan(0);
+  });
+
+  it('honours the granularity knob — a smaller budget makes more slides', async () => {
+    const coarse = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, sectionTokens: 500 });
+    const fine = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, sectionTokens: 20 });
+    expect(fine.slides.length).toBeGreaterThan(coarse.slides.length);
+  });
+
+  it('reports progress through every stage, ending at 1', async () => {
+    const seen: string[] = [];
+    let last = -1;
+    await buildPresentation({
+      markdown: MD,
+      ttsProvider: fakeTts(),
+      iconLibrary: fakeIcons(),
+      onProgress: (p) => {
+        seen.push(p.phase);
+        expect(p.fraction).toBeGreaterThanOrEqual(last - 1e-9);
+        last = p.fraction;
+      },
+    });
+    expect(new Set(seen)).toEqual(new Set(['sections', 'slides', 'icons', 'audio', 'timing', 'done']));
+    expect(last).toBe(1);
+  });
+
+  it('batches narration by SENTENCE by default — the mode the slide cuts rely on', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    const expected = splitIntoBatchesBySentences(build.speechSource, DEFAULT_BATCH_TOKENS);
+    expect(build.transcript).toHaveLength(expected.length);
+  });
+
+  it('honours an explicit ttsMode override', async () => {
+    const build = await buildPresentation({
+      markdown: MD,
+      ttsProvider: fakeTts(),
+      skipIcons: true,
+      ttsMode: 'char',
+    });
+    const expected = splitIntoBatches(build.speechSource, DEFAULT_BATCH_CHARS);
+    expect(build.transcript).toHaveLength(expected.length);
+  });
+
+  it('stays gapless and lossless under every batching mode', async () => {
+    for (const ttsMode of ['char', 'token', 'sentence'] as const) {
+      const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, ttsMode });
+      // The timing precondition must hold whichever splitter ran.
+      expect(build.transcript.map((t) => t.raw).join('')).toBe(build.speechSource);
+      for (let i = 1; i < build.slides.length; i++) {
+        expect(build.slides[i].start).toBe(build.slides[i - 1].end);
+      }
+    }
+  });
+
+  it('rejects an empty document with a readable message', async () => {
+    await expect(buildPresentation({ markdown: '   \n\n  ', ttsProvider: fakeTts(), skipIcons: true })).rejects.toThrow(
+      /Nothing to present/,
+    );
+  });
+
+  it('rejects with AbortError when cancelled up front', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, signal: ac.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('carries the verbatim source onto each slide for narration traceability', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    build.slides.forEach((s, i) => expect(s.sourceText).toBe(build.sections[i].text));
+  });
+});
+
+describe('toDeckJson', () => {
+  it('serialises a timed, self-describing deck', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    const json = toDeckJson(build, 'notes.md') as {
+      source: string;
+      slides: { start: number; end: number; title: string }[];
+      durationSeconds: number;
+    };
+
+    expect(json.source).toBe('notes.md');
+    expect(json.slides).toHaveLength(build.slides.length);
+    expect(json.durationSeconds).toBeGreaterThan(0);
+    // Round-trips through JSON without loss.
+    expect(() => JSON.parse(JSON.stringify(json))).not.toThrow();
+    for (let i = 1; i < json.slides.length; i++) {
+      expect(json.slides[i].start).toBeGreaterThanOrEqual(json.slides[i - 1].start);
+    }
+  });
+});
+
+describe('toFullJson', () => {
+  it('dumps every slide field verbatim — nothing picked or dropped', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+    const json = toFullJson(build, build.slides, DEFAULT_THEME, 'notes.md') as {
+      slides: Record<string, unknown>[];
+    };
+
+    expect(json.slides).toHaveLength(build.slides.length);
+    // Every key present on the in-memory slide survives the export.
+    for (const key of Object.keys(build.slides[0])) {
+      expect(json.slides[0]).toHaveProperty(key);
+    }
+    expect(json.slides[0].sourceText).toBe(build.slides[0].sourceText);
+    expect(json.slides[0].overrides).toEqual(build.slides[0].overrides);
+  });
+
+  it('carries the theme, sections, transcript and resolved icons', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+    const json = toFullJson(build, build.slides, DEFAULT_THEME, 'notes.md') as {
+      kind: string;
+      version: number;
+      theme: { accent: string };
+      sections: unknown[];
+      transcript: unknown[];
+      icons: Record<string, string | null>;
+      audio: { speechSource: string; voice: string };
+    };
+
+    expect(json.kind).toBe('drift.presentation.full');
+    expect(json.version).toBe(1);
+    expect(json.theme.accent).toBe(DEFAULT_THEME.accent);
+    expect(json.sections).toHaveLength(build.sections.length);
+    expect(json.transcript).toHaveLength(build.transcript.length);
+    expect(Object.keys(json.icons).length).toBeGreaterThan(0);
+    // The narrated text is recoverable from the archive alone.
+    expect(json.audio.speechSource).toBe(build.speechSource);
+    expect(json.audio.voice).toBe(build.voice);
+  });
+
+  it('round-trips through JSON without loss or cycles', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+    const json = toFullJson(build, build.slides, DEFAULT_THEME, 'notes.md');
+    const text = JSON.stringify(json);
+    expect(() => JSON.parse(text)).not.toThrow();
+    expect(JSON.parse(text)).toEqual(JSON.parse(JSON.stringify(json)));
+    // The audio Blob must NOT leak in — it is not serialisable.
+    expect(text).not.toContain('[object Blob]');
+  });
+
+  it('preserves per-slide overrides the user set', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    const edited = build.slides.map((s, i) =>
+      i === 0 ? { ...s, overrides: { accent: '#ff0000', layout: 'comparison' as const } } : s,
+    );
+    const json = toFullJson(build, edited, DEFAULT_THEME, 'notes.md') as {
+      slides: { overrides: Record<string, string> }[];
+    };
+    expect(json.slides[0].overrides).toEqual({ accent: '#ff0000', layout: 'comparison' });
+  });
+});
