@@ -80,6 +80,7 @@ async function init(msg: TtsWorkerInit): Promise<Tts> {
   // Kokoro) the GPU init can WEDGE (never resolve/reject), which would hang the
   // whole worker `init` and leave voice mode "stuck on Starting". The timeout
   // guarantees we always reach a working engine.
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const WEBGPU_DEADLINE_MS = 45_000;
     const webgpu = KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
@@ -87,13 +88,18 @@ async function init(msg: TtsWorkerInit): Promise<Tts> {
       device: 'webgpu',
       progress_callback: reportProgress,
     }) as unknown as Promise<Tts>;
-    const timeout = new Promise<never>((_, rej) =>
-      setTimeout(() => rej(new Error('WebGPU Kokoro init timed out')), WEBGPU_DEADLINE_MS),
-    );
+    const timeout = new Promise<never>((_, rej) => {
+      deadline = setTimeout(() => rej(new Error('WebGPU Kokoro init timed out')), WEBGPU_DEADLINE_MS);
+    });
     return await Promise.race([webgpu, timeout]);
   } catch (err) {
     post({ type: 'progress', phase: `WebGPU unavailable (${err instanceof Error ? err.message : 'init failed'}) → q8/WASM fallback`, fraction: null });
     return await loadWasm();
+  } finally {
+    // Whichever way the race settled, the loser is still armed. Left pending it
+    // keeps the worker's event loop alive for a further 45s after a fast WebGPU
+    // init — and fires a rejection nobody is listening for.
+    clearTimeout(deadline);
   }
 }
 

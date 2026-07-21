@@ -42,25 +42,42 @@ describe('Playground — tool tabs', () => {
     expect(screen.getByPlaceholderText(/text you want spoken/i)).toBeTruthy();
   });
 
-  it('defaults narration batching to Smart · sentences', async () => {
-    render(<Playground onBack={() => {}} />);
+  // Batching lives behind the Advanced disclosure now — it has a right default
+  // and the other modes are for people who know why they want them.
+  async function openAdvancedBatching() {
     fireEvent.click(screen.getByRole('tab', { name: /Generate Presentation/i }));
     await screen.findByRole('button', { name: /Build presentation/i });
+    fireEvent.click(screen.getByRole('button', { name: /Advanced · narration batching/i }));
+  }
 
-    // Sentence boundaries are what the slide timeline gets cut on, so this is
-    // the right default here even though the TTS tool defaults to chars.
-    expect(screen.getByRole('tab', { name: /Smart · sentences/i }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByRole('tab', { name: /Fast · chars/i }).getAttribute('aria-selected')).toBe('false');
+  it('defaults narration batching to Smart · sentences', async () => {
+    render(<Playground onBack={() => {}} />);
+    await openAdvancedBatching();
+
+    // Sentence boundaries are what the slide timeline gets cut on — and what
+    // every other entry point defaults to (the TTS tool, ttsBatch itself).
+    expect(screen.getByRole('radio', { name: /Smart · sentences/i }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: /Fast · chars/i }).getAttribute('aria-checked')).toBe('false');
   });
 
   it('lets the batching mode be changed', async () => {
     render(<Playground onBack={() => {}} />);
-    fireEvent.click(screen.getByRole('tab', { name: /Generate Presentation/i }));
-    await screen.findByRole('button', { name: /Build presentation/i });
+    await openAdvancedBatching();
 
-    fireEvent.click(screen.getByRole('tab', { name: /Precise · tokens/i }));
-    expect(screen.getByRole('tab', { name: /Precise · tokens/i }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByRole('tab', { name: /Smart · sentences/i }).getAttribute('aria-selected')).toBe('false');
+    fireEvent.click(screen.getByRole('radio', { name: /Precise · tokens/i }));
+    expect(screen.getByRole('radio', { name: /Precise · tokens/i }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: /Smart · sentences/i }).getAttribute('aria-checked')).toBe('false');
+  });
+
+  // The Text to Speech tool used to default to 'char' while the presentation
+  // tool defaulted to 'sentence' — same control, same words, different result
+  // depending on which tab you were standing in.
+  it('defaults the Text to Speech tool to Smart · sentences too', () => {
+    render(<Playground onBack={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: /Advanced · batching/i }));
+
+    expect(screen.getByRole('radio', { name: /Smart · sentences/i }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('radio', { name: /Fast · chars/i }).getAttribute('aria-checked')).toBe('false');
   });
 
   it('keeps Build disabled until there is a document', async () => {

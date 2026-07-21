@@ -483,6 +483,13 @@ export class VoiceController {
       const speak = async (chunk: string, countAsHeard = true) => {
         const clean = cleanForTts(chunk);
         if (!clean) return;
+        // Bail BEFORE synthesising, not just after. Chunks are queued a sentence
+        // at a time as tokens stream in, so by the time the user barges in (or
+        // hits Stop) several can already be waiting on `ttsTail`. Checking only
+        // after the synth would run every one of them to completion on the GPU
+        // and then throw the audio away — the backlog, not one unit of work,
+        // sets how long the burn lasts.
+        if (abort.signal.aborted) return;
         const kokoro = await this.ensureKokoro(); // lazy — first speak awaits the background warm
         const pcm = await kokoro.synthesize(clean, { sid: 0, voice: this.opts.voice });
         if (abort.signal.aborted) return;

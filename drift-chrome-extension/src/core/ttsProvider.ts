@@ -134,7 +134,11 @@ export class KokoroWasmTtsProvider implements TtsProvider {
     const runtime = await this.get();
     if (req.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     // sid is the sherpa contract; voice NAME is what kokoro-js uses. Pass both.
-    const pcm = await runtime.synthesize(spoken, { sid, voice, speed: req.speed ?? 1.0 });
+    const pcm = await this.cancellable(
+      runtime.synthesize(spoken, { sid, voice, speed: req.speed ?? 1.0 }),
+      runtime,
+      req.signal,
+    );
 
     if (!pcm.samples?.length) throw new Error('Kokoro produced no audio samples');
     const sampleRate = pcm.sampleRate || KOKORO_SAMPLE_RATE;
@@ -143,6 +147,57 @@ export class KokoroWasmTtsProvider implements TtsProvider {
     req.onProgress?.(`${durationSeconds.toFixed(1)}s · ${(wav.length / 1024).toFixed(0)} KB`);
 
     return { wav, durationSeconds, sampleRate, voice, spoken };
+  }
+
+  /**
+   * Await `work`, but give up the INSTANT `signal` fires — and take the engine
+   * down with it.
+   *
+   * A Kokoro synthesis is one uninterruptible ONNX call inside the worker (see
+   * the note at the top of ttsWorker.ts). There is no message we can post that
+   * makes it return early, so a cancel that merely stopped awaiting would hand
+   * control back to the UI while the worker kept a core — or the GPU, on the
+   * WebGPU path — pinned for the rest of the batch. On a slow machine that is
+   * tens of seconds of work the user has already said they don't want, and it
+   * competes with whatever they do next. `free()` terminates the worker thread,
+   * which IS the kill: the WASM/WebGPU work dies with the thread that owns it.
+   *
+   * The price is a cold start next time — the model DATA is still in
+   * CacheStorage, but the graph/shader compile happens again. Dropping the
+   * cached runtime is what makes that rebuild automatic rather than a wedge.
+   * Paying a few seconds on the next run is the right trade against burning the
+   * machine for a result that is going to be thrown away.
+   */
+  private async cancellable<T>(work: Promise<T>, runtime: KokoroRuntime, signal?: AbortSignal): Promise<T> {
+    if (!signal) return work;
+    // Swallow a late rejection from the abandoned synth: once we've rejected on
+    // the signal nobody is awaiting `work`, and an unhandled rejection from a
+    // cancel the user asked for is pure noise.
+    work.catch(() => {});
+
+    let onAbort!: () => void;
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        onAbort = () => {
+          // Reject FIRST so the caller unblocks on the signal itself rather
+          // than on the engine tearing down — cancellation latency must not
+          // depend on how a given runtime implements free().
+          reject(new DOMException('Aborted', 'AbortError'));
+          // Drop the cache before terminating: get() must never hand out the
+          // runtime we're killing, even to a caller queued behind us.
+          if (this.runtime) this.runtime = null;
+          try {
+            runtime.free();
+          } catch {
+            /* already gone — nothing left to kill */
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        work.then(resolve, reject);
+      });
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 

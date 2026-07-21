@@ -16,5 +16,8 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    // Unmounts React trees between tests. Required because `globals` is off, so
+    // @testing-library never registers its own cleanup — see src/test/setup.ts.
+    setupFiles: ['src/test/setup.ts'],
   },
 });

@@ -382,6 +382,220 @@ describe.each(FIXTURES)('$name — full deck timing', ({ file }) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Property fuzz. The tests above check cases someone thought of; this one checks
+// the cases nobody did. Every invariant a video encoder actually relies on is
+// asserted over thousands of randomly-shaped decks — empty sections, zero-length
+// segments, silent gaps, audio far too short for the deck, minimums that cannot
+// possibly fit. Seeded, so a failure is replayable rather than a ghost.
+// ---------------------------------------------------------------------------
+
+/** mulberry32 — a tiny deterministic PRNG. A fuzz test you can't replay is a liability. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface FuzzCase {
+  sections: string[];
+  transcript: { start: number; end: number; raw: string }[];
+  opts: { minDuration: number; totalDuration?: number };
+  total: number;
+}
+
+/** A random-but-legal deck: sections and segments always partition ONE string. */
+function fuzzCase(r: () => number): FuzzCase {
+  const n = 1 + Math.floor(r() * 12);
+  const sections = Array.from({ length: n }, () => {
+    const len = Math.floor(r() * 30); // 0 is allowed — empty sections are real
+    const ch = r() < 0.2 ? ' ' : String.fromCharCode(97 + Math.floor(r() * 26));
+    return ch.repeat(len);
+  });
+
+  const speech = sections.join('');
+  // Cut the speech at random points, so the segments tile it exactly. Duplicate
+  // cuts collapse; an extra cut at a boundary yields a zero-length segment.
+  const cuts = new Set<number>([0, speech.length]);
+  for (let i = Math.floor(r() * 12); i > 0; i--) cuts.add(Math.floor(r() * (speech.length + 1)));
+  const marks = [...cuts].sort((a, b) => a - b);
+  const raws: string[] = [];
+  for (let i = 1; i < marks.length; i++) raws.push(speech.slice(marks[i - 1], marks[i]));
+
+  // Gapless timeline, occasionally with a lead-in silence and zero-length beats.
+  let t = r() < 0.25 ? r() * 3 : 0;
+  const transcript = raws.map((raw) => {
+    const start = t;
+    t += r() < 0.1 ? 0 : r() * 4;
+    return { start, end: t, raw };
+  });
+
+  const lastEnd = transcript.length ? transcript[transcript.length - 1].end : 0;
+  const minDuration = [0, 0.5, 1.5, 3][Math.floor(r() * 4)];
+  // Sometimes override the total: shorter than the audio (crop), longer (trailing
+  // silence), or exactly zero (degenerate).
+  const pick = r();
+  const totalDuration =
+    pick < 0.5 ? undefined : pick < 0.7 ? lastEnd * 0.4 : pick < 0.9 ? lastEnd * 2 + 1 : 0;
+
+  return {
+    sections,
+    transcript,
+    opts: { minDuration, totalDuration },
+    total: totalDuration ?? lastEnd,
+  };
+}
+
+/** Assert every contract the encoder depends on. Returns nothing; throws on violation. */
+function assertInvariants(c: FuzzCase) {
+  const timings = alignSectionsToAudio(c.sections, c.transcript, c.opts);
+  const n = c.sections.length;
+  const ctx = () => JSON.stringify({ sections: c.sections.map((s) => s.length), opts: c.opts, total: c.total });
+
+  // Shape: one timing per section, in order.
+  expect(timings, ctx()).toHaveLength(n);
+  timings.forEach((t, i) => expect(t.sectionIndex, ctx()).toBe(i));
+
+  // Every number is a real number — no NaN leaking into the encoder.
+  for (const t of timings) {
+    expect(Number.isFinite(t.start), ctx()).toBe(true);
+    expect(Number.isFinite(t.end), ctx()).toBe(true);
+    expect(Number.isFinite(t.duration), ctx()).toBe(true);
+  }
+
+  // Spans exactly [0, total], gapless, monotonic, self-consistent.
+  expect(timings[0].start, ctx()).toBe(0);
+  expect(timings[n - 1].end, ctx()).toBeCloseTo(c.total, 3);
+  for (let i = 0; i < n; i++) {
+    expect(timings[i].duration, ctx()).toBeGreaterThanOrEqual(0);
+    expect(timings[i].duration, ctx()).toBeCloseTo(timings[i].end - timings[i].start, 6);
+    if (i > 0) expect(timings[i].start, ctx()).toBe(timings[i - 1].end);
+  }
+
+  // The transcript is partitioned: every segment owned once, in ascending order.
+  const owned = timings.flatMap((t) => t.segmentIndices);
+  expect(owned, ctx()).toHaveLength(c.transcript.length);
+  expect(new Set(owned).size, ctx()).toBe(c.transcript.length);
+  expect(owned, ctx()).toEqual([...owned].sort((a, b) => a - b));
+
+  // `narrated` is exactly "owns at least one segment".
+  for (const t of timings) expect(t.narrated, ctx()).toBe(t.segmentIndices.length > 0);
+
+  // ── The two readability contracts, which TRADE AGAINST EACH OTHER ──────
+  //
+  // `strictSync` (the default) and `minDuration` cannot both be honoured in
+  // general, and the module picks sync. A narrated slide may never appear before
+  // its own first spoken word, so its start is a hard floor; when two floors sit
+  // closer together than the slides between them need, someone gets squeezed.
+  //
+  // A global `n * minDuration <= total` budget check CANNOT see that, because the
+  // shortfall is LOCAL. Real example from this fuzzer: 3 slides, min 3s, total
+  // 9.12s (budget fine) — but slide 2's first word lands at 9.12s, so it can only
+  // ever get 0.002s on screen. Asserting the minimum there tests a promise the
+  // module deliberately does not make.
+  //
+  // So assert each contract where it actually applies.
+
+  // 1. DEFAULT (strictSync on): a narrated slide is never on screen BEFORE the
+  //    audio describing it begins — so its own first word is a FLOOR on its
+  //    start, never a ceiling. (It may legitimately start LATER: several slides
+  //    can share a first-word timestamp when a zero-length segment sits on a
+  //    boundary, and they obviously cannot all start at that instant.)
+  //    Tolerance covers the ms rounding applied to every boundary.
+  //    Slide 0 is exempt: the deck is pinned to begin at t=0, and that outranks
+  //    the floor. With a lead-in silence the first word can land at 0.7s, and
+  //    holding slide 0 back until then would open the video on black.
+  //    The floor is also capped by the deck's END: `totalDuration` may crop the
+  //    timeline shorter than the audio, and a slide whose first word falls past
+  //    the crop cannot start there — it collapses onto the end instead.
+  timings.forEach((t, i) => {
+    if (i === 0 || !t.narrated) return;
+    const firstWord = Math.min(c.transcript[t.segmentIndices[0]].start, c.total);
+    expect(t.start, ctx()).toBeGreaterThanOrEqual(firstWord - 0.0011);
+  });
+
+  // 2. strictSync OFF: the older behaviour, which buys the minimum by starting
+  //    short slides early. THERE the global budget is the right predicate, so
+  //    the minimum must hold whenever the audio can fit it.
+  const relaxed = alignSectionsToAudio(c.sections, c.transcript, { ...c.opts, strictSync: false });
+  if (n * c.opts.minDuration <= c.total - 1e-9) {
+    for (const t of relaxed) {
+      expect(t.duration, ctx()).toBeGreaterThanOrEqual(c.opts.minDuration - 0.0011);
+    }
+  }
+  // …and it must still be a valid timeline, not just a generous one.
+  expect(relaxed[0].start, ctx()).toBe(0);
+  expect(relaxed[n - 1].end, ctx()).toBeCloseTo(c.total, 3);
+  for (let i = 1; i < n; i++) expect(relaxed[i].start, ctx()).toBe(relaxed[i - 1].end);
+}
+
+describe('alignSectionsToAudio — property fuzz (2000 random decks)', () => {
+  it('holds every timeline invariant across randomly-shaped decks', () => {
+    const r = rng(0xc0ffee);
+    for (let i = 0; i < 2000; i++) assertInvariants(fuzzCase(r));
+  });
+
+  it('holds them again on a different seed', () => {
+    const r = rng(0x5eed);
+    for (let i = 0; i < 2000; i++) assertInvariants(fuzzCase(r));
+  });
+});
+
+// `enforceMinDurations` is exported, so its contract has to hold for ANY caller,
+// not just for the arguments alignSectionsToAudio happens to build. Fuzzing it
+// directly is what surfaced the floors-past-`total` hole: alignSectionsToAudio
+// clamps floors before calling, so going through it could never have found this.
+describe('enforceMinDurations — property fuzz, called directly', () => {
+  it('spans exactly [0, total] and stays monotonic, for any input', () => {
+    const r = rng(0xb0a7);
+    for (let trial = 0; trial < 3000; trial++) {
+      const n = 1 + Math.floor(r() * 10);
+      const total = r() < 0.1 ? 0 : r() * 30;
+      const minDuration = [0, 0.5, 1.5, 3, 100][Math.floor(r() * 5)];
+
+      // Boundaries deliberately unsorted / out of range — the function's job is
+      // to repair them, so handing it only well-formed input tests nothing.
+      const raw = [0, ...Array.from({ length: n - 1 }, () => r() * 40).sort((a, b) => a - b), total];
+      if (r() < 0.3) raw[1 + Math.floor(r() * (n - 1))] = r() * 60; // break the sort
+      // Floors: sometimes absent, sometimes sane, sometimes past the end of the audio.
+      const floors =
+        r() < 0.35
+          ? undefined
+          : raw.map((_, i) => (i >= 1 && i < n && r() < 0.5 ? r() * (r() < 0.25 ? 60 : total) : -Infinity));
+
+      const out = enforceMinDurations(raw, total, minDuration, floors);
+      const ctx = JSON.stringify({ raw, total, minDuration, floors });
+
+      expect(out, ctx).toHaveLength(n + 1);
+      expect(out[0], ctx).toBe(0);
+      expect(out[n], ctx).toBe(total); // never past the end of the audio
+      for (let i = 1; i <= n; i++) {
+        expect(Number.isFinite(out[i]), ctx).toBe(true);
+        expect(out[i], ctx).toBeGreaterThanOrEqual(out[i - 1]); // monotonic → no negative slides
+        expect(out[i], ctx).toBeLessThanOrEqual(total + 1e-9); // inside the audio
+      }
+    }
+  });
+
+  it('never lets a floor stretch the deck past the audio', () => {
+    // The worked case: a floor at 20s inside a 10s clip used to return [0,20,20].
+    expect(enforceMinDurations([0, 5, 10], 10, 1.5, [-Infinity, 20, -Infinity])).toEqual([0, 10, 10]);
+    // Two of them, cascading.
+    const two = enforceMinDurations([0, 5, 8, 10], 10, 1.5, [-Infinity, 30, 30, -Infinity]);
+    expect(two[two.length - 1]).toBe(10);
+    expect(two).toEqual([...two].sort((a, b) => a - b));
+  });
+
+  it('still honours a floor that IS inside the audio', () => {
+    // The cap must not weaken the never-early guarantee it exists to protect.
+    expect(enforceMinDurations([0, 5, 10], 10, 1.5, [-Infinity, 6, -Infinity])).toEqual([0, 6, 10]);
+  });
+});
+
 describe('formatTimecode', () => {
   it('formats seconds as HH:MM:SS.mmm', () => {
     expect(formatTimecode(0)).toBe('00:00:00.000');

@@ -160,10 +160,12 @@ describe('theme resolution', () => {
     expect(applyPreset(DEFAULT_THEME, 'nope')).toEqual(DEFAULT_THEME);
   });
 
-  it('every preset is a complete, valid colour set', () => {
+  it('every preset is a complete, valid colour set with a unique id', () => {
     for (const p of THEME_PRESETS) {
-      for (const c of [p.background, p.accent, p.foreground]) expect(c).toMatch(/^#[0-9a-f]{6}$/i);
+      for (const c of [p.background, p.accent, p.foreground]) expect(c, p.id).toMatch(/^#[0-9a-f]{6}$/i);
     }
+    const ids = THEME_PRESETS.map((p) => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it('hasOverrides detects a customised slide', () => {

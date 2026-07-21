@@ -68,6 +68,11 @@ export function SpokenSummary({
   // instead of loading the 92 MB model a second time.
   const audioRef = useRef<HTMLAudioElement>(null);
   const blobUrlRef = useRef<string | null>(null);
+  // First Listen on a cold engine loads the model and runs an inference — on a
+  // slow machine that is tens of seconds during which the card used to offer
+  // nothing but a disabled button. Cancelling frees the worker (the provider
+  // terminates it on abort), so a mistaken press costs seconds, not minutes.
+  const synthAbortRef = useRef<AbortController | null>(null);
 
   // Web Speech fallback: a local voice.
   const speechVoiceRef = useRef<SpeechSynthesisVoice | undefined>(undefined);
@@ -166,9 +171,11 @@ export function SpokenSummary({
     }
     setPhase('loading');
     setError(null);
+    const ac = new AbortController();
+    synthAbortRef.current = ac;
     try {
       const { ttsVoice } = await getSettings();
-      const res = await getSharedTtsProvider().synthesize({ text, voice: ttsVoice });
+      const res = await getSharedTtsProvider().synthesize({ text, voice: ttsVoice, signal: ac.signal });
       const url = URL.createObjectURL(new Blob([res.wav.buffer as ArrayBuffer], { type: 'audio/wav' }));
       blobUrlRef.current = url;
       setVoiceName(res.voice);
@@ -186,6 +193,12 @@ export function SpokenSummary({
         /* parent-side cache is fail-soft; ignore */
       }
     } catch (e) {
+      // A cancel is not a failure: falling back to the system voice here would
+      // start speaking the very thing the user just stopped.
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        setPhase('idle');
+        return;
+      }
       // First synthesis can fail even when the glue probe passed (model assets
       // missing, OOM, engine vanished mid-run). Degrade to the browser voice and
       // — crucially — honor the SAME press by speaking immediately, so the user
@@ -199,6 +212,8 @@ export function SpokenSummary({
         setError(e instanceof Error ? e.message : String(e));
         setPhase('idle');
       }
+    } finally {
+      synthAbortRef.current = null;
     }
   }
 
@@ -284,6 +299,15 @@ export function SpokenSummary({
             aria-label={phase === 'loading' ? 'Synthesizing' : 'Listen to the spoken summary'}
           >
             {phase === 'loading' ? '… Synthesizing' : '▶ Listen'}
+          </button>
+        )}
+        {phase === 'loading' && (
+          <button
+            className="spoken-btn ghost"
+            onClick={() => synthAbortRef.current?.abort()}
+            aria-label="Cancel synthesis"
+          >
+            ■ Cancel
           </button>
         )}
         {phase === 'speaking' && (

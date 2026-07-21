@@ -49,6 +49,16 @@ function fakeContext() {
       calls.push({ method: 'createRadialGradient', args });
       return { addColorStop: () => {} };
     },
+    // The reveal transitions (wipe/iris/blinds) clip rather than transform, and
+    // page-turn shades with a linear gradient. Without these the fake context
+    // throws on exactly the transitions that need the most care — so the sweep
+    // below would be silently blind to them.
+    createLinearGradient: (...args: unknown[]) => {
+      calls.push({ method: 'createLinearGradient', args });
+      return { addColorStop: () => {} };
+    },
+    rect: noop('rect'),
+    clip: noop('clip'),
     drawImage: noop('drawImage'),
     fillText: noop('fillText'),
     fillRect: noop('fillRect'),

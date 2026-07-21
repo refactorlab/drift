@@ -1,0 +1,108 @@
+[
+  {
+    "index": 0,
+    "title": "Product Presentation: CGB-Home Compact Mechanical Folder",
+    "headings": [
+      "Product Presentation: CGB-Home Compact Mechanical Folder",
+      "Part 1: High-Level Product Presentation",
+      "Executive Summary",
+      "Core Value Proposition",
+      "User Interaction Workflow"
+    ],
+    "headingPath": [
+      "Product Presentation: CGB-Home Compact Mechanical Folder"
+    ],
+    "level": 1,
+    "tokens": 424,
+    "startLine": 1,
+    "endLine": 36,
+    "text": "# Product Presentation: CGB-Home Compact Mechanical Folder\n\n**Document Ref:** CGB-X2-DD-001\n\n**Classification:** Engineering & Product Design Specification\n\n**Power Requirements:** 0.0 kW (100% Kinetic / Manual Operation)\n\n---\n\n## Part 1: High-Level Product Presentation\n\n*Executive Summary, Value Proposition, and User Experience Framework.*\n\n### Executive Summary\n\nThe **CGB-Home Compact** is the world’s first household-scale, zero-electricity, fully automated laundry folding appliance. Designed to sit seamlessly on a standard laundry room countertop, the machine eliminates manual sorting, shaking, spreading, and folding. By replacing sensors, digital microcontrollers, and electronic servos with **deterministic clockwork kinematics and passive material physics**, the CGB-Home Compact delivers industrial-grade reliability, an infinite operational lifespan, and zero energy costs.\n\n### Core Value Proposition\n\n* **Zero-Electricity Automation:** Operates entirely independent of the electrical grid, eliminating standby power drain, cords, and battery degradation.\n* **True Hands-Free Pipeline:** Users dump an unorganized basket of mixed laundry directly into the hopper. The machine automatically isolates, flattens, aligns, folds, and stacks the garments.\n* **Appliance-Scale Footprint:** Features a skeletal, space-saving chassis that collapses down to an ultra-thin portfolio (~1.5 cm frame width when folded down) or fits permanently on a countertop with a footprint smaller than a standard microwave.\n* **Textile-Agnostic Processing:** Passively adapts to varying fabric masses, weights, and friction profiles—processing everything from thin silk camisoles to heavy winter denim without jamming.\n\n### User Interaction Workflow\n\n```\n[ 1. DUMP ] ──> Unsorted, tangled laundry basket dropped into the top hopper.\n[ 2. CRANK ] ──> Smooth, low-effort actuation of the manual side handle.\n[ 3. STACK ] ──> Perfectly folded, compressed garments accumulate in the bottom tray.\n\n```\n\n---\n\n",
+    "raw": "# Product Presentation: CGB-Home Compact Mechanical Folder\n\n**Document Ref:** CGB-X2-DD-001\n\n**Classification:** Engineering & Product Design Specification\n\n**Power Requirements:** 0.0 kW (100% Kinetic / Manual Operation)\n\n---\n\n## Part 1: High-Level Product Presentation\n\n*Executive Summary, Value Proposition, and User Experience Framework.*\n\n### Executive Summary\n\nThe **CGB-Home Compact** is the world’s first household-scale, zero-electricity, fully automated laundry folding appliance. Designed to sit seamlessly on a standard laundry room countertop, the machine eliminates manual sorting, shaking, spreading, and folding. By replacing sensors, digital microcontrollers, and electronic servos with **deterministic clockwork kinematics and passive material physics**, the CGB-Home Compact delivers industrial-grade reliability, an infinite operational lifespan, and zero energy costs.\n\n### Core Value Proposition\n\n* **Zero-Electricity Automation:** Operates entirely independent of the electrical grid, eliminating standby power drain, cords, and battery degradation.\n* **True Hands-Free Pipeline:** Users dump an unorganized basket of mixed laundry directly into the hopper. The machine automatically isolates, flattens, aligns, folds, and stacks the garments.\n* **Appliance-Scale Footprint:** Features a skeletal, space-saving chassis that collapses down to an ultra-thin portfolio (~1.5 cm frame width when folded down) or fits permanently on a countertop with a footprint smaller than a standard microwave.\n* **Textile-Agnostic Processing:** Passively adapts to varying fabric masses, weights, and friction profiles—processing everything from thin silk camisoles to heavy winter denim without jamming.\n\n### User Interaction Workflow\n\n```\n[ 1. DUMP ] ──> Unsorted, tangled laundry basket dropped into the top hopper.\n[ 2. CRANK ] ──> Smooth, low-effort actuation of the manual side handle.\n[ 3. STACK ] ──> Perfectly folded, compressed garments accumulate in the bottom tray.\n\n```\n\n---\n\n"
+  },
+  {
+    "index": 1,
+    "title": "Part 2: Low-Level Technical Specification",
+    "headings": [
+      "Part 2: Low-Level Technical Specification"
+    ],
+    "headingPath": [
+      "Product Presentation: CGB-Home Compact Mechanical Folder",
+      "Part 2: Low-Level Technical Specification"
+    ],
+    "level": 2,
+    "tokens": 179,
+    "startLine": 37,
+    "endLine": 56,
+    "text": "## Part 2: Low-Level Technical Specification\n\n*Kinematic Subsystems, Mathematical Frameworks, and Structural Engineering Data.*\n\n```\n                 ===================================================\n                   CGB-HOME COMPACT INTERNAL KINETIC BLOCK DIAGRAM\n                 ===================================================\n\n     +-----------------------+\n     | Manual Recharge Crank | ──(Spine Shaft)──+\n     +-----------------------+                  │\n                                                ▼\n  Step 1: Singulation ──► Step 2: Splaying ──► Step 3: Trigger ──► Step 4: Cascade Fold\n  [Finned Roller Gate]    [Divergent Tracks]   [Balanced Sear]     [Momentum Flaps]\n           ▲                                                              │\n           └─────────────────── (Spring Rewind / Reset) ──────────────────┘\n\n```\n\n",
+    "raw": "## Part 2: Low-Level Technical Specification\n\n*Kinematic Subsystems, Mathematical Frameworks, and Structural Engineering Data.*\n\n```\n                 ===================================================\n                   CGB-HOME COMPACT INTERNAL KINETIC BLOCK DIAGRAM\n                 ===================================================\n\n     +-----------------------+\n     | Manual Recharge Crank | ──(Spine Shaft)──+\n     +-----------------------+                  │\n                                                ▼\n  Step 1: Singulation ──► Step 2: Splaying ──► Step 3: Trigger ──► Step 4: Cascade Fold\n  [Finned Roller Gate]    [Divergent Tracks]   [Balanced Sear]     [Momentum Flaps]\n           ▲                                                              │\n           └─────────────────── (Spring Rewind / Reset) ──────────────────┘\n\n```\n\n"
+  },
+  {
+    "index": 2,
+    "title": "1. Subsystem Engineering Breakdowns",
+    "headings": [
+      "1. Subsystem Engineering Breakdowns",
+      "Step 1: Passive Singulation Module (Bulk Material Separation)",
+      "Step 2: Passive Orientation & Splaying Module (Dynamic Flattening)"
+    ],
+    "headingPath": [
+      "1. Subsystem Engineering Breakdowns"
+    ],
+    "level": 1,
+    "tokens": 390,
+    "startLine": 57,
+    "endLine": 78,
+    "text": "### 1. Subsystem Engineering Breakdowns\n\n#### Step 1: Passive Singulation Module (Bulk Material Separation)\n\n* **Mechanism:** Funnel-shaped gravity hopper interfacing with counter-rotating separation drums. The driving roller features 50A durometer polyurethane fins. The opposing pinch-gate roller is mounted to a counterweighted floating yoke.\n* **Kinematic Logic:** Uses a thickness-dependent mechanical feedback loop. When a single garment passes, the gate remains in its baseline state. If a double-feed occurs, the excess fabric thickness forces the yoke outward, engaging a localized sprag clutch that instantly locks the pinch-gate roller, sliding the secondary item backward into the hopper.\n* **Boundary Conditions:**\n\n$$\\mu_{\\text{rubber-fabric}} F_{N, \\text{gate}} > \\mu_{\\text{fabric-fabric}} F_{N, \\text{fin}}$$\n\n\n\n#### Step 2: Passive Orientation & Splaying Module (Dynamic Flattening)\n\n* **Mechanism:** A 45° polished Polyoxymethylene (POM) gravity slide bounded by left and right diverging roller lanes set at a $\\theta = 30^\\circ$ outward angle.\n* **Kinematic Logic:** The heavy core of the garment travels rapidly down the ultra-low-friction center track. The loose sleeves drape over the high-friction, outward-spinning splay rollers driven via polyurethane O-ring belts off the main spine shaft. This velocity differential creates a uniform lateral tension vector, flattening wrinkles and extending sleeves passively.\n* **Torque Overload Protection:** To eliminate the risk of tearing delicate textiles, each splay shaft contains a spring-loaded brass friction clutch calibrated to slip precisely at:\n\n$$\\tau_{\\text{slip}} = 0.125\\text{ N}\\cdot\\text{m}$$\n\n\n\n",
+    "raw": "### 1. Subsystem Engineering Breakdowns\n\n#### Step 1: Passive Singulation Module (Bulk Material Separation)\n\n* **Mechanism:** Funnel-shaped gravity hopper interfacing with counter-rotating separation drums. The driving roller features 50A durometer polyurethane fins. The opposing pinch-gate roller is mounted to a counterweighted floating yoke.\n* **Kinematic Logic:** Uses a thickness-dependent mechanical feedback loop. When a single garment passes, the gate remains in its baseline state. If a double-feed occurs, the excess fabric thickness forces the yoke outward, engaging a localized sprag clutch that instantly locks the pinch-gate roller, sliding the secondary item backward into the hopper.\n* **Boundary Conditions:**\n\n$$\\mu_{\\text{rubber-fabric}} F_{N, \\text{gate}} > \\mu_{\\text{fabric-fabric}} F_{N, \\text{fin}}$$\n\n\n\n#### Step 2: Passive Orientation & Splaying Module (Dynamic Flattening)\n\n* **Mechanism:** A 45° polished Polyoxymethylene (POM) gravity slide bounded by left and right diverging roller lanes set at a $\\theta = 30^\\circ$ outward angle.\n* **Kinematic Logic:** The heavy core of the garment travels rapidly down the ultra-low-friction center track. The loose sleeves drape over the high-friction, outward-spinning splay rollers driven via polyurethane O-ring belts off the main spine shaft. This velocity differential creates a uniform lateral tension vector, flattening wrinkles and extending sleeves passively.\n* **Torque Overload Protection:** To eliminate the risk of tearing delicate textiles, each splay shaft contains a spring-loaded brass friction clutch calibrated to slip precisely at:\n\n$$\\tau_{\\text{slip}} = 0.125\\text{ N}\\cdot\\text{m}$$\n\n\n\n"
+  },
+  {
+    "index": 3,
+    "title": "Step 3: Mechanical Cascade Initiation (Garment-Weight Trigger)",
+    "headings": [
+      "Step 3: Mechanical Cascade Initiation (Garment-Weight Trigger)",
+      "Step 4: Automated Sequential Fold Engine (Momentum Cascade)",
+      "Step 5: Output Stacking & Kinetic Recharge"
+    ],
+    "headingPath": [
+      "1. Subsystem Engineering Breakdowns",
+      "Step 3: Mechanical Cascade Initiation (Garment-Weight Trigger)"
+    ],
+    "level": 2,
+    "tokens": 433,
+    "startLine": 79,
+    "endLine": 99,
+    "text": "#### Step 3: Mechanical Cascade Initiation (Garment-Weight Trigger)\n\n* **Mechanism:** Tapered V-notch structural collar alignment guide terminating at a counterbalanced, hairspring-loaded master sear.\n* **Kinematic Logic:** The garment slides collar-first into the V-notch, aligning its geometric center plane ($X = 0$) to the machine's origin. The forward edge impacts the sear lever. When the sliding mass exceeds $0.15\\text{ N}$ of force along the slope, the sear rotates, releasing the primary spring-loaded latch of the folding engine.\n\n#### Step 4: Automated Sequential Fold Engine (Momentum Cascade)\n\n* **Mechanism:** Three independent folding flaps constructed from skeletonized glass-filled polypropylene, actuated by pre-wound 17-7 PH stainless steel torsion springs.\n* **Kinematic Logic:**\n* **Flap 1 (Left Wing):** Sweeps through a rapid 110° arc, abruptly striking a heavy silicone rotary damper. The flap halts instantly, decoupling its drive spring via a one-way sprag bearing; the fabric sleeve continues moving via pure momentum to complete its fold over the shirt body.\n* **Domino Chain Latch:** As Flap 1 returns to its home position via a lightweight return spring, its hinge pin strikes a mechanical rocker link that trips the latch for Flap 2 (Right Wing). Flap 2 repeats the cycle and subsequently fires Flap 3 (Bottom Hem Flap).\n\n\n\n#### Step 5: Output Stacking & Kinetic Recharge\n\n* **Mechanism:** Split bomb-bay trapdoor deck panels linked to a bottom accumulating tray with a self-sinking, spring-resisted stacking platform.\n* **Kinematic Logic:** As Flap 3 reaches its peak terminal stroke, it hits a mechanical limit pin that opens the floor panels. The completely folded garment drops vertically into the storage bin. Turning the manual side handle one full rotation winds all three folding springs back onto their sears, closes the trapdoor, and advances the singulator for the next cycle.\n\n---\n\n",
+    "raw": "#### Step 3: Mechanical Cascade Initiation (Garment-Weight Trigger)\n\n* **Mechanism:** Tapered V-notch structural collar alignment guide terminating at a counterbalanced, hairspring-loaded master sear.\n* **Kinematic Logic:** The garment slides collar-first into the V-notch, aligning its geometric center plane ($X = 0$) to the machine's origin. The forward edge impacts the sear lever. When the sliding mass exceeds $0.15\\text{ N}$ of force along the slope, the sear rotates, releasing the primary spring-loaded latch of the folding engine.\n\n#### Step 4: Automated Sequential Fold Engine (Momentum Cascade)\n\n* **Mechanism:** Three independent folding flaps constructed from skeletonized glass-filled polypropylene, actuated by pre-wound 17-7 PH stainless steel torsion springs.\n* **Kinematic Logic:**\n* **Flap 1 (Left Wing):** Sweeps through a rapid 110° arc, abruptly striking a heavy silicone rotary damper. The flap halts instantly, decoupling its drive spring via a one-way sprag bearing; the fabric sleeve continues moving via pure momentum to complete its fold over the shirt body.\n* **Domino Chain Latch:** As Flap 1 returns to its home position via a lightweight return spring, its hinge pin strikes a mechanical rocker link that trips the latch for Flap 2 (Right Wing). Flap 2 repeats the cycle and subsequently fires Flap 3 (Bottom Hem Flap).\n\n\n\n#### Step 5: Output Stacking & Kinetic Recharge\n\n* **Mechanism:** Split bomb-bay trapdoor deck panels linked to a bottom accumulating tray with a self-sinking, spring-resisted stacking platform.\n* **Kinematic Logic:** As Flap 3 reaches its peak terminal stroke, it hits a mechanical limit pin that opens the floor panels. The completely folded garment drops vertically into the storage bin. Turning the manual side handle one full rotation winds all three folding springs back onto their sears, closes the trapdoor, and advances the singulator for the next cycle.\n\n---\n\n"
+  },
+  {
+    "index": 4,
+    "title": "2. Physical & Material Specifications Matrix",
+    "headings": [
+      "2. Physical & Material Specifications Matrix"
+    ],
+    "headingPath": [
+      "2. Physical & Material Specifications Matrix"
+    ],
+    "level": 1,
+    "tokens": 282,
+    "startLine": 100,
+    "endLine": 112,
+    "text": "### 2. Physical & Material Specifications Matrix\n\n| Module / Component | Manufacturing Material | Surface Finish / Property | Engineering Function |\n| --- | --- | --- | --- |\n| **Chassis & Structural Frame** | Anodized Space-Grey Aluminum | Sandblasted, Matte | Torsional rigidity, ultra-light overall weight. |\n| **Folding Decks** | Glass-Filled Polypropylene | Honeycomb Pattern | Minimizes mass moment of inertia ($I = 0.0072\\text{ kg}\\cdot\\text{m}^2$). |\n| **Deck Grip Elements** | Cobalt-Blue TPU (40A) | Directional Herringbone Ribs | Vector fabric anchoring and controlled drag. |\n| **Drive Train Gears** | Molded Nylon 6-6 / Brass | Involute Profile (Self-Lubricating) | Dust-tolerant, grease-free kinematic transmission. |\n| **Energy Storage Units** | 17-7 PH Stainless Steel | Shot-Peened | Torsion springs calibrated to $\\tau = 0.375\\text{ N}\\cdot\\text{m}$ at peak load. |\n| **Kinematic Buffers** | High-Viscosity Silicone Fluid | Sealed Rotary Cartridge | Dissipates impact energy at 110° deceleration points. |\n\n---\n\n",
+    "raw": "### 2. Physical & Material Specifications Matrix\n\n| Module / Component | Manufacturing Material | Surface Finish / Property | Engineering Function |\n| --- | --- | --- | --- |\n| **Chassis & Structural Frame** | Anodized Space-Grey Aluminum | Sandblasted, Matte | Torsional rigidity, ultra-light overall weight. |\n| **Folding Decks** | Glass-Filled Polypropylene | Honeycomb Pattern | Minimizes mass moment of inertia ($I = 0.0072\\text{ kg}\\cdot\\text{m}^2$). |\n| **Deck Grip Elements** | Cobalt-Blue TPU (40A) | Directional Herringbone Ribs | Vector fabric anchoring and controlled drag. |\n| **Drive Train Gears** | Molded Nylon 6-6 / Brass | Involute Profile (Self-Lubricating) | Dust-tolerant, grease-free kinematic transmission. |\n| **Energy Storage Units** | 17-7 PH Stainless Steel | Shot-Peened | Torsion springs calibrated to $\\tau = 0.375\\text{ N}\\cdot\\text{m}$ at peak load. |\n| **Kinematic Buffers** | High-Viscosity Silicone Fluid | Sealed Rotary Cartridge | Dissipates impact energy at 110° deceleration points. |\n\n---\n\n"
+  },
+  {
+    "index": 5,
+    "title": "3. Reliability Engineering Constants",
+    "headings": [
+      "3. Reliability Engineering Constants"
+    ],
+    "headingPath": [
+      "3. Reliability Engineering Constants"
+    ],
+    "level": 1,
+    "tokens": 77,
+    "startLine": 113,
+    "endLine": 116,
+    "text": "### 3. Reliability Engineering Constants\n\n* **Mean Time Between Maintenance (MTBM):** 50,000 cycles (Requires simple visual inspection of mechanical linkages only; zero electrical components to fail).\n* **Environmental Tolerances:** Operational range from 5% to 95% relative humidity; fully immune to laundry room steam, lint accumulation, and ambient heat variations.",
+    "raw": "### 3. Reliability Engineering Constants\n\n* **Mean Time Between Maintenance (MTBM):** 50,000 cycles (Requires simple visual inspection of mechanical linkages only; zero electrical components to fail).\n* **Environmental Tolerances:** Operational range from 5% to 95% relative humidity; fully immune to laundry room steam, lint accumulation, and ambient heat variations."
+  }
+]

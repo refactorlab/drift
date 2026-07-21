@@ -81,6 +81,44 @@ describe('ttsStore.downloadTts — explicit one-time model download', () => {
   });
 });
 
+// Cancelling a ~92 MB download used to be a no-op that only froze the progress
+// bar: the signal was passed to the progress CALLBACK, never to the download.
+describe('ttsStore.downloadTts — cancellation', () => {
+  beforeEach(() => installChromeMock());
+  afterEach(() => vi.restoreAllMocks());
+
+  it('hands the signal to the factory so the download itself can stop', async () => {
+    let seen: AbortSignal | undefined;
+    const factory: RuntimeFactory = async (_a, _p, signal) => {
+      seen = signal;
+      return fakeRuntime;
+    };
+    const ac = new AbortController();
+    await downloadTts(undefined, factory, ac.signal);
+    expect(seen).toBe(ac.signal);
+  });
+
+  it('does not run the factory at all when already aborted', async () => {
+    const factory = vi.fn<RuntimeFactory>(async () => fakeRuntime);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(downloadTts(undefined, factory, ac.signal)).rejects.toThrow(/abort/i);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('does not record the model when the cancel lands as the download completes', async () => {
+    // The factory resolves (bytes are cached) but the user cancelled meanwhile.
+    // Recording it would make isTtsAvailable claim a model nobody waited for.
+    const ac = new AbortController();
+    const factory: RuntimeFactory = async () => {
+      ac.abort();
+      return fakeRuntime;
+    };
+    await expect(downloadTts(undefined, factory, ac.signal)).rejects.toThrow(/abort/i);
+    expect((await getSettings()).tts).toBeUndefined();
+  });
+});
+
 describe('ttsStore.loadKokoroRuntime — asset resolution + injected factory', () => {
   beforeEach(() => installChromeMock());
   afterEach(() => vi.restoreAllMocks());

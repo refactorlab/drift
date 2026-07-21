@@ -3,8 +3,7 @@ import { buildPresentation, overallFraction, toDeckJson, toFullJson } from './bu
 import { DEFAULT_THEME } from './slideTheme';
 import { IconLibrary, type FetchLike } from './slideIcons';
 import {
-  splitIntoBatches,
-  splitIntoBatchesBySentences,
+  splitSectionsForSpeech,
   DEFAULT_BATCH_CHARS,
   DEFAULT_BATCH_TOKENS,
 } from './ttsBatch';
@@ -94,6 +93,24 @@ describe('buildPresentation', () => {
     }
   });
 
+  it('choreographs every slide, with each element cued inside its own window', async () => {
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), iconLibrary: fakeIcons() });
+
+    for (const slide of build.slides) {
+      expect(slide.cues).toBeDefined();
+      // The title always cues at the slide's own start...
+      expect(slide.cues?.at.title).toBe(slide.start);
+      // ...and nothing is ever cued outside the window the slide is on screen.
+      for (const t of Object.values(slide.cues?.at ?? {})) {
+        expect(t).toBeGreaterThanOrEqual(slide.start);
+        expect(t).toBeLessThanOrEqual(slide.end);
+      }
+      // A narrated slide's bullets are paced, not all piled on the slide start.
+      const bulletCues = slide.bullets.map((_, i) => slide.cues?.at[`bullet:${i}`]);
+      expect(bulletCues.every((t) => t != null)).toBe(slide.narrated);
+    }
+  });
+
   it('synthesises the SECTION JOIN, not the raw markdown — the timing precondition', async () => {
     const provider = fakeTts();
     const spy = vi.spyOn(provider, 'synthesize');
@@ -165,20 +182,27 @@ describe('buildPresentation', () => {
     expect(last).toBe(1);
   });
 
-  it('batches narration by SENTENCE by default — the mode the slide cuts rely on', async () => {
+  it('batches narration PER SECTION by sentence — so no batch spans a slide', async () => {
     const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
-    const expected = splitIntoBatchesBySentences(build.speechSource, DEFAULT_BATCH_TOKENS);
+    const sectionTexts = build.sections.map((s) => s.text);
+    // The transcript is the sections' batches laid end to end — NOT the whole
+    // document split at once. On this doc the global split merges the three short
+    // sections into a single batch; per-section keeps them separate (≥1 each), so
+    // every slide gets its own narration instead of sharing one segment.
+    const expected = splitSectionsForSpeech(sectionTexts, 'sentence', DEFAULT_BATCH_TOKENS).flatMap((s) => s.batches);
     expect(build.transcript).toHaveLength(expected.length);
+    expect(build.transcript.length).toBeGreaterThanOrEqual(build.sections.length);
   });
 
-  it('honours an explicit ttsMode override', async () => {
+  it('honours an explicit ttsMode override, still splitting per section', async () => {
     const build = await buildPresentation({
       markdown: MD,
       ttsProvider: fakeTts(),
       skipIcons: true,
       ttsMode: 'char',
     });
-    const expected = splitIntoBatches(build.speechSource, DEFAULT_BATCH_CHARS);
+    const sectionTexts = build.sections.map((s) => s.text);
+    const expected = splitSectionsForSpeech(sectionTexts, 'char', DEFAULT_BATCH_CHARS).flatMap((s) => s.batches);
     expect(build.transcript).toHaveLength(expected.length);
   });
 
@@ -256,7 +280,12 @@ describe('toFullJson', () => {
       version: number;
       theme: { accent: string };
       sections: unknown[];
-      transcript: unknown[];
+      transcript: {
+        slideCount: number;
+        segmentCount: number;
+        slides: unknown[];
+        segments: { slideIndex: number }[];
+      };
       icons: Record<string, string | null>;
       audio: { speechSource: string; voice: string };
     };
@@ -265,7 +294,12 @@ describe('toFullJson', () => {
     expect(json.version).toBe(1);
     expect(json.theme.accent).toBe(DEFAULT_THEME.accent);
     expect(json.sections).toHaveLength(build.sections.length);
-    expect(json.transcript).toHaveLength(build.transcript.length);
+    // The archive's transcript is now SLIDE-SYNCED: a slide chapter list plus a
+    // segment per transcript entry, each tagged with its owning slide.
+    expect(json.transcript.segmentCount).toBe(build.transcript.length);
+    expect(json.transcript.segments).toHaveLength(build.transcript.length);
+    expect(json.transcript.slides).toHaveLength(build.slides.length);
+    expect(json.transcript.segments.every((s) => s.slideIndex >= 0)).toBe(true);
     expect(Object.keys(json.icons).length).toBeGreaterThan(0);
     // The narrated text is recoverable from the archive alone.
     expect(json.audio.speechSource).toBe(build.speechSource);

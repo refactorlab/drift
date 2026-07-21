@@ -26,9 +26,26 @@ import {
 import { getSettings, patchSettings } from '../state/settings';
 import { saveTextFile } from '../core/saveFile';
 import { PresentationTool } from './presentation/PresentationTool';
+import { Segmented, Tabs, tabPanelId, ProgressBar } from '../ui/controls';
 
 type Tool = 'tts' | 'presentation';
 type Status = 'idle' | 'model' | 'working' | 'done' | 'error';
+
+const TOOL_TABS = [
+  { id: 'tts', label: '🔊 Text to Speech' },
+  { id: 'presentation', label: '🎬 Generate Presentation' },
+] as const;
+
+const SOURCE_OPTIONS = [
+  { id: 'paste', label: 'Paste text' },
+  { id: 'file', label: 'Upload file' },
+] as const;
+
+const SPLIT_OPTIONS = [
+  { id: 'char', label: 'Fast · chars', hint: 'Character budget — closest to the PR-comment audio' },
+  { id: 'token', label: 'Precise · tokens', hint: 'BPE-token budget (tiktoken) — tighter fit to the model window' },
+  { id: 'sentence', label: 'Smart · sentences', hint: 'Sentence boundaries (abbreviation & decimal aware) — best for prose' },
+] as const;
 
 type Result = {
   url: string;
@@ -84,27 +101,30 @@ export function Playground({ onBack }: { onBack: () => void }) {
       </header>
 
       <div className="pg">
-        <div className="pg-tabs" role="tablist">
-          <button
-            className={`pg-tab ${tool === 'tts' ? 'active' : ''}`}
-            role="tab"
-            aria-selected={tool === 'tts'}
-            onClick={() => setTool('tts')}
-          >
-            🔊 Text to Speech
-          </button>
-          <button
-            className={`pg-tab ${tool === 'presentation' ? 'active' : ''}`}
-            role="tab"
-            aria-selected={tool === 'presentation'}
-            onClick={() => setTool('presentation')}
-          >
-            🎬 Generate Presentation
-          </button>
-        </div>
+        <Tabs
+          className="pg-tabs"
+          itemClassName="pg-tab"
+          idPrefix="pg-tool"
+          label="On-device tool"
+          options={TOOL_TABS}
+          value={tool}
+          onChange={setTool}
+        />
 
-        {tool === 'tts' && <TextToSpeech />}
-        {tool === 'presentation' && <PresentationTool />}
+        {tool === 'tts' && (
+          <div id={tabPanelId('pg-tool', 'tts')} role="tabpanel" aria-labelledby="pg-tool-tab-tts">
+            <TextToSpeech />
+          </div>
+        )}
+        {tool === 'presentation' && (
+          <div
+            id={tabPanelId('pg-tool', 'presentation')}
+            role="tabpanel"
+            aria-labelledby="pg-tool-tab-presentation"
+          >
+            <PresentationTool />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -116,8 +136,12 @@ function TextToSpeech() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [voice, setVoice] = useState(DEFAULT_VOICE);
   const [speed, setSpeed] = useState(1);
-  const [splitMode, setSplitMode] = useState<SplitMode>('char');
+  // Smart/sentence, matching the Generate Presentation tool and the ttsBatch
+  // default — batch boundaries are audible seams, so they belong on sentence
+  // ends rather than wherever a character budget happens to run out.
+  const [splitMode, setSplitMode] = useState<SplitMode>('sentence');
   const [dragOver, setDragOver] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [status, setStatus] = useState<Status>('idle');
   const [prog, setProg] = useState<BatchProgress | null>(null);
@@ -188,11 +212,18 @@ function TextToSpeech() {
     if (await isTtsAvailable()) return;
     setStatus('model');
     setModelPct(0);
-    await downloadTts((p) => {
-      if (signal.aborted) return;
-      setModelPct(p.fraction != null ? Math.round(p.fraction * 100) : null);
-      setProg({ phase: 'preparing', message: p.phase, fraction: p.fraction });
-    });
+    // The signal goes to downloadTts itself, not just to this callback: guarding
+    // only the setState would leave Cancel looking like it worked while ~92 MB
+    // kept arriving in the background.
+    await downloadTts(
+      (p) => {
+        if (signal.aborted) return;
+        setModelPct(p.fraction != null ? Math.round(p.fraction * 100) : null);
+        setProg({ phase: 'preparing', message: p.phase, fraction: p.fraction });
+      },
+      undefined,
+      signal,
+    );
   }
 
   async function generate() {
@@ -311,7 +342,6 @@ function TextToSpeech() {
     }
   }
 
-  const pct = prog?.fraction != null ? Math.round(prog.fraction * 100) : null;
 
   return (
     <div className="pg-panel">
@@ -320,23 +350,16 @@ function TextToSpeech() {
         inputs are batched automatically — no length limit, nothing leaves your machine.
       </p>
 
-      {/* Input mode */}
-      <div className="pg-seg" role="tablist">
-        <button
-          className={`pg-seg-btn ${inputMode === 'paste' ? 'active' : ''}`}
-          onClick={() => setInputMode('paste')}
+      {/* ── 1 · Source ─────────────────────────────────────────────────── */}
+      <section className="pv-step">
+        <h4 className="pv-step-title">Source</h4>
+        <Segmented
+          label="Where the text comes from"
+          options={SOURCE_OPTIONS}
+          value={inputMode}
+          onChange={setInputMode}
           disabled={busy}
-        >
-          Paste text
-        </button>
-        <button
-          className={`pg-seg-btn ${inputMode === 'file' ? 'active' : ''}`}
-          onClick={() => setInputMode('file')}
-          disabled={busy}
-        >
-          Upload file
-        </button>
-      </div>
+        />
 
       {inputMode === 'paste' ? (
         <textarea
@@ -392,35 +415,66 @@ function TextToSpeech() {
         </div>
       )}
 
-      {/* Batching mode — how the text is chopped into synthesis batches. Every
-          mode also enforces a spoken-token ceiling so no batch overruns Kokoro's
-          window (which would silently drop words). */}
-      <div className="pg-mode">
-        <div className="pg-mode-head">
-          <span className="pg-mode-title">Batching</span>
-          <span className="pg-mode-hint">
-            {splitMode === 'char'
-              ? 'Fast · character budget — closest to the PR-comment audio'
-              : splitMode === 'token'
-                ? 'Precise · BPE-token budget (tiktoken) — tighter fit to the model window'
-                : 'Smart · sentence boundaries (abbreviation & decimal aware) — best for prose'}
-          </span>
-        </div>
-        <div className="pg-seg" role="tablist">
-          {(['char', 'token', 'sentence'] as const).map((m) => (
-            <button
-              key={m}
-              className={`pg-seg-btn ${splitMode === m ? 'active' : ''}`}
-              role="tab"
-              aria-selected={splitMode === m}
-              onClick={() => setSplitMode(m)}
+      </section>
+
+      {/* ── 2 · Voice ──────────────────────────────────────────────────── */}
+      <section className="pv-step">
+        <h4 className="pv-step-title">
+          Voice
+          <span className="pv-step-hint">Synthesised on-device — nothing leaves your machine</span>
+        </h4>
+        <div className="pg-controls">
+          <label className="pg-ctl">
+            <span>Voice</span>
+            <select className="model-select" value={voice} disabled={busy} onChange={(e) => setVoice(e.target.value)}>
+              {Object.keys(KOKORO_VOICE_SID).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="pg-ctl">
+            <span>Speed · {speed.toFixed(2)}×</span>
+            <input
+              type="range"
+              min={0.5}
+              max={1.5}
+              step={0.05}
+              value={speed}
               disabled={busy}
-            >
-              {m === 'char' ? 'Fast · chars' : m === 'token' ? 'Precise · tokens' : 'Smart · sentences'}
-            </button>
-          ))}
+              onChange={(e) => setSpeed(Number(e.target.value))}
+            />
+          </label>
         </div>
-      </div>
+      </section>
+
+      {/* ── Advanced ───────────────────────────────────────────────────────
+          How the text is chopped into synthesis batches. Every mode enforces a
+          spoken-token ceiling so no batch overruns Kokoro's window (which would
+          silently drop words) — so the default is safe and this is a tuning
+          knob, not a decision the user has to make. */}
+      <section className="pv-step">
+        <button className="pv-disclosure" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((v) => !v)}>
+          <span className="pv-disclosure-caret">{advancedOpen ? '▾' : '▸'}</span>
+          Advanced · batching
+          {!advancedOpen && (
+            <span className="pv-disclosure-value">{SPLIT_OPTIONS.find((o) => o.id === splitMode)?.label}</span>
+          )}
+        </button>
+        {advancedOpen && (
+          <>
+            <Segmented
+              label="Batching"
+              options={SPLIT_OPTIONS}
+              value={splitMode}
+              onChange={setSplitMode}
+              disabled={busy}
+            />
+            <p className="pv-note">{SPLIT_OPTIONS.find((o) => o.id === splitMode)?.hint}</p>
+          </>
+        )}
+      </section>
 
       {/* Estimate strip */}
       {chars > 0 && (
@@ -437,32 +491,6 @@ function TextToSpeech() {
         </div>
       )}
 
-      {/* Controls */}
-      <div className="pg-controls">
-        <label className="pg-ctl">
-          <span>Voice</span>
-          <select className="model-select" value={voice} disabled={busy} onChange={(e) => setVoice(e.target.value)}>
-            {Object.keys(KOKORO_VOICE_SID).map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="pg-ctl">
-          <span>Speed · {speed.toFixed(2)}×</span>
-          <input
-            type="range"
-            min={0.5}
-            max={1.5}
-            step={0.05}
-            value={speed}
-            disabled={busy}
-            onChange={(e) => setSpeed(Number(e.target.value))}
-          />
-        </label>
-      </div>
-
       {/* Action */}
       {!busy ? (
         <button className="btn block pg-generate" onClick={() => void generate()} disabled={!text.trim()}>
@@ -476,27 +504,31 @@ function TextToSpeech() {
 
       {/* Progress */}
       {busy && (
-        <div className="pg-progress">
-          <div className="pg-bar">
-            <div
-              className={`pg-bar-fill ${pct == null ? 'indet' : ''}`}
-              style={pct == null ? undefined : { width: `${pct}%` }}
-            />
-          </div>
-          <div className="pg-progress-row">
-            <span className="pg-progress-msg">
-              {status === 'model'
-                ? `Downloading voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
-                : (prog?.message ?? 'Starting…')}
-            </span>
-            {pct != null && <span className="pg-progress-pct">{pct}%</span>}
-          </div>
-          {prog?.audioSeconds ? <div className="pg-progress-sub">{fmtDuration(prog.audioSeconds)} of audio so far</div> : null}
-        </div>
+        <ProgressBar
+          fraction={status === 'model' && modelPct != null ? modelPct / 100 : (prog?.fraction ?? null)}
+          message={
+            status === 'model'
+              ? `Downloading voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
+              : (prog?.message ?? 'Starting…')
+          }
+          detail={
+            status === 'model'
+              ? 'Cancel stops the download — nothing is kept part-way.'
+              : prog?.audioSeconds
+                ? `${fmtDuration(prog.audioSeconds)} of audio so far`
+                : undefined
+          }
+        />
       )}
 
       {/* Error */}
-      {error && <div className="pg-error">⚠ {error}</div>}
+      {/* role=alert: a build can fail minutes after the click, by which time the
+          user is looking elsewhere. Silence would read as "still working". */}
+      {error && (
+        <div className="pg-error" role="alert">
+          ⚠ {error}
+        </div>
+      )}
 
       {/* Result */}
       {result && status === 'done' && (

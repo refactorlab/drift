@@ -84,12 +84,27 @@ describe('PresentationTool — the built studio', () => {
     expect(screen.getByRole('button', { name: /⬇ Full slides JSON/ })).toBeTruthy();
   });
 
-  it('places the export actions ABOVE the content editor in the DOM', async () => {
+  // Export and the slide editor used to STACK, which put the export row below a
+  // full editor's worth of inputs. They are tabs now, so the guarantee is
+  // stronger than "above in the DOM": the editor isn't on screen at all until
+  // asked for, and export is what you land on.
+  it('opens on the Export panel, with the content editor not mounted', async () => {
     await buildDeck();
-    const mp3 = screen.getByRole('button', { name: /⬇ MP3/ });
-    const content = screen.getByText('Content');
-    // Node.compareDocumentPosition: 4 === "content follows mp3".
-    expect(mp3.compareDocumentPosition(content) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole('button', { name: /⬇ MP3/ })).toBeTruthy();
+    expect(screen.queryByText('Content')).toBeNull();
+  });
+
+  it('swaps to the slide editor without scrolling past the export actions', async () => {
+    await buildDeck();
+    fireEvent.click(screen.getByRole('tab', { name: /Slide/ }));
+
+    expect(screen.getByText('Content')).toBeTruthy();
+    // …and the export row is unmounted rather than pushed below the fold.
+    expect(screen.queryByRole('button', { name: /⬇ MP3/ })).toBeNull();
+
+    // The way back is always one click — the switcher never scrolls away.
+    fireEvent.click(screen.getByRole('tab', { name: /Export/ }));
+    expect(screen.getByRole('button', { name: /⬇ MP3/ })).toBeTruthy();
   });
 
   it('opens the design modal from the studio', async () => {
@@ -137,5 +152,112 @@ describe('PresentationTool — the panel hands itself over to the studio', () =>
     expect(screen.getByRole('button', { name: /Rebuild presentation/i })).toBeTruthy();
     // The studio is still there underneath.
     expect(screen.getByRole('button', { name: /⬇ Full slides JSON/ })).toBeTruthy();
+  });
+
+  // Reopening used to be a one-way door: nothing closed the form again short of
+  // a full rebuild, so "change the voice" cost you the studio for the session.
+  it('closes the reopened form again without rebuilding', async () => {
+    await buildDeck();
+    fireEvent.click(screen.getByRole('button', { name: /Change ▾/ }));
+    expect(screen.getByPlaceholderText(/headings become slides/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Done$/ }));
+
+    expect(screen.queryByPlaceholderText(/headings become slides/i)).toBeNull();
+    expect(screen.getByRole('button', { name: /Change ▾/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /⬇ Full slides JSON/ })).toBeTruthy();
+  });
+});
+
+describe('PresentationTool — advanced settings stay visible while folded', () => {
+  beforeEach(() => {
+    installChromeMock();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:fake');
+    globalThis.URL.revokeObjectURL = vi.fn();
+  });
+  afterEach(() => cleanup());
+
+  it('folds narration batching away but still shows which mode is set', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    const disclosure = screen.getByRole('button', { name: /Advanced · narration batching/i });
+
+    // Folded: the segments are gone, but the current value is still on screen —
+    // hiding a control must not hide what the build is going to do.
+    expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+    expect(disclosure.textContent).toMatch(/Smart · sentences/);
+    expect(screen.queryByRole('radio', { name: /Fast · chars/ })).toBeNull();
+
+    fireEvent.click(disclosure);
+    expect(disclosure.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('radio', { name: /Fast · chars/ })).toBeTruthy();
+  });
+});
+
+describe('PresentationTool — overheating guard controls', () => {
+  beforeEach(() => {
+    installChromeMock();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:fake');
+    globalThis.URL.revokeObjectURL = vi.fn();
+  });
+  afterEach(() => cleanup());
+
+  it('shows the cooldown fields defaulting to 45s every 50 slides', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    const spin = screen.getAllByRole('spinbutton') as HTMLInputElement[];
+    const values = spin.map((i) => i.value);
+    expect(values).toContain('45');
+    expect(values).toContain('50');
+  });
+
+  it('lets the interval be edited (0 turns the automatic cooldown off in the copy)', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    // The "every N slides" field is the one defaulting to 50.
+    const every = (screen.getAllByRole('spinbutton') as HTMLInputElement[]).find((i) => i.value === '50')!;
+    fireEvent.change(every, { target: { value: '0' } });
+    expect(screen.getByText(/Automatic cooldown off/i)).toBeTruthy();
+  });
+
+  it('describes the schedule when the guard is on', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    expect(screen.getByText(/Cools 45s after every 50 slides/i)).toBeTruthy();
+  });
+});
+
+describe('PresentationTool — Pause/Resume during a build', () => {
+  beforeEach(() => {
+    installChromeMock();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:fake');
+    globalThis.URL.revokeObjectURL = vi.fn();
+  });
+  afterEach(() => cleanup());
+
+  it('shows a Pause button while building and toggles it to Resume', async () => {
+    // Hold the build open so status stays 'building' long enough to assert on.
+    const { buildPresentation } = await import('../../core/buildPresentation');
+    (buildPresentation as unknown as { mockImplementationOnce: (f: () => Promise<unknown>) => void }).mockImplementationOnce(
+      () => new Promise(() => {}), // never resolves — the build is "in progress"
+    );
+
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    fireEvent.change(screen.getByPlaceholderText(/headings become slides/i), {
+      target: { value: '# Title\n\nBody text.' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /Build presentation/i }));
+
+    // The build is now pending → Pause is offered.
+    const pause = await screen.findByRole('button', { name: /⏸ Pause/ });
+    fireEvent.click(pause);
+    // The governor emitted 'paused' → the button flips to Resume.
+    expect(await screen.findByRole('button', { name: /▶ Resume/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /▶ Resume/ }));
+    expect(await screen.findByRole('button', { name: /⏸ Pause/ })).toBeTruthy();
+    // Cancel is always available alongside Pause.
+    expect(screen.getByRole('button', { name: /^Cancel$/ })).toBeTruthy();
   });
 });

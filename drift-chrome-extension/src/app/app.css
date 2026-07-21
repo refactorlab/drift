@@ -2224,6 +2224,11 @@ html[data-theme='dark'] body {
 /* ── Playground ──────────────────────────────────────────────────────────
    On-device tools workbench (Playground.tsx). First tool: Text to Speech. */
 .pg {
+  /* Rendered height of the sticky .pg-tabs strip below: 10px top padding +
+     a 33px tab (8 + 13 line-box + 10 + 2px indicator) + 1px bottom border.
+     Anything that sticks UNDER the tool tabs offsets by this. */
+  --pg-tabs-h: 44px;
+
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -2689,49 +2694,9 @@ html[data-theme='dark'] body {
   font-size: 11.5px;
 }
 
-/* Theme presets */
-.pv-presets {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-  gap: 6px;
-}
-.pv-preset {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px;
-  border: 1px solid var(--drift-border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--drift-fg-muted);
-  font: 500 10.5px/1.2 var(--drift-font);
-  cursor: pointer;
-  text-align: left;
-}
-.pv-preset.active {
-  border-color: var(--drift-accent);
-  color: var(--drift-fg);
-}
-.pv-preset-swatch {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  border: 1.5px solid;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.pv-preset-swatch > span {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-}
-.pv-preset-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* (The `.pv-preset*` rules that lived here belonged to ThemePanel, the panel
+   DesignStudio replaced. Both are gone — theme presets are SlideThumb tiles in
+   the modal's Colours tab now.) */
 
 /* Logo drop / paste target */
 .pv-logo-drop {
@@ -2758,6 +2723,34 @@ html[data-theme='dark'] body {
   max-height: 48px;
   max-width: 100%;
   object-fit: contain;
+}
+
+/* Background image: a wider, 16:9-ish drop zone so its preview reads as a slide
+   backdrop rather than a logo chip, and a verdict line coloured by severity. */
+.pv-bg-drop {
+  min-height: 96px;
+  overflow: hidden;
+}
+.pv-bg-preview {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+}
+.pv-bg-verdict {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.pv-bg-verdict.lvl-good {
+  color: var(--drift-good);
+}
+.pv-bg-verdict.lvl-warn {
+  color: var(--drift-warn);
+}
+.pv-bg-verdict.lvl-bad {
+  color: var(--drift-bad);
 }
 
 /* Slide editor header */
@@ -2939,6 +2932,71 @@ html[data-theme='dark'] body {
   grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   gap: 10px;
 }
+
+/* ── Visual style picker ─────────────────────────────────────────────────
+   A horizontal rail rather than the wrapping grid the layouts use. Two reasons:
+   the catalogue is long enough that a grid would push the footer's Apply button
+   off a ~400px panel, and a rail says "there are more, keep going" where a grid
+   that happens to end on a row boundary looks complete.
+
+   Scroll-snap so a flick lands on a card instead of between two. */
+.pv-style-row {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  /* Room for the selected card's ring + the focus outline, which would
+     otherwise be clipped by the scroll container. */
+  padding: 4px 4px 10px;
+  margin: 0 -4px;
+  scrollbar-width: thin;
+}
+.pv-style-row > * {
+  scroll-snap-align: start;
+  flex: none;
+}
+
+/* The Auto-select card. Not a SlideThumb: there is no single frame that honestly
+   depicts "whichever style fits", and rendering one arbitrary style under the
+   word "Auto" would read as a claim about what you're going to get. */
+.pv-style-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  width: 148px;
+  /* Matches SlideThumb's 16:9 canvas + its label line, so the rail's baseline
+     is even. */
+  min-height: calc(148px * 9 / 16);
+  padding: 10px 12px;
+  border: 1px solid var(--drift-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--drift-accent) 8%, transparent);
+  color: var(--drift-fg);
+  cursor: pointer;
+  text-align: left;
+}
+.pv-style-card:hover {
+  border-color: var(--drift-accent);
+}
+.pv-style-card.selected {
+  border-color: var(--drift-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--drift-accent) 45%, transparent);
+}
+.pv-style-auto-mark {
+  font-size: 18px;
+  line-height: 1;
+  color: var(--drift-accent);
+}
+.pv-style-name {
+  font: 700 12px/1.2 var(--drift-font);
+}
+.pv-style-blurb {
+  font: 400 10.5px/1.3 var(--drift-font);
+  color: var(--drift-fg-muted);
+}
 .pv-thumb {
   display: flex;
   flex-direction: column;
@@ -3092,6 +3150,153 @@ html[data-theme='dark'] body {
   color: var(--drift-accent);
 }
 
+/* ── Build form ──────────────────────────────────────────────────────────
+   The form is a child of `.pg-panel` (display:flex, gap:12px), so before it had
+   a rule of its own its whole contents collapsed into ONE flex item and lost the
+   12px rhythm every sibling got. Restating the column here gives the steps their
+   own spacing, slightly wider than the panel's so the numbered bands read as
+   groups rather than a continuous run of inputs. */
+.pv-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Header only appears on a REOPENED form (a deck already exists) — it carries
+   the Done control that closes it again. */
+/* Cancel + Pause during a build sit side by side rather than stacked full-width. */
+.pv-build-actions {
+  display: flex;
+  gap: 8px;
+}
+.pv-build-actions .pg-generate {
+  flex: 1;
+}
+.pv-pause {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Overheating-guard number fields — small inline steppers, not full-width. */
+.pv-cooldown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.pv-cooldown-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 12px/1 var(--drift-font);
+  color: var(--drift-fg-muted);
+}
+.pv-cooldown-field input {
+  width: 56px;
+  padding: 5px 6px;
+  border: 1px solid var(--drift-border);
+  border-radius: 6px;
+  background: var(--drift-bg);
+  color: var(--drift-fg);
+  font: 600 13px/1 var(--drift-font);
+  text-align: right;
+}
+.pv-cooldown-field input:disabled {
+  opacity: 0.55;
+}
+
+.pv-setup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pv-setup-head-title {
+  flex: 1;
+  font: 700 11px/1 var(--drift-font);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--drift-fg-muted);
+}
+
+/* One decision per step: a title, an optional hint, and the control(s). */
+.pv-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pv-step-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  font: 700 11px/1.2 var(--drift-font);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--drift-fg);
+}
+.pv-step-hint {
+  font: 400 11px/1.3 var(--drift-font);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--drift-fg-muted);
+}
+
+/* Disclosure for the settings that have a right default and a wrong-looking
+   name. Shows the current value while closed, so folding it never hides what
+   the build is actually going to do. */
+.pv-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px dashed var(--drift-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--drift-fg-muted);
+  font: 600 11px/1.2 var(--drift-font);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-align: left;
+}
+.pv-disclosure:hover {
+  border-color: var(--drift-fg-muted);
+  color: var(--drift-fg);
+}
+.pv-disclosure:focus-visible {
+  outline: 2px solid var(--drift-accent);
+  outline-offset: 1px;
+}
+.pv-disclosure-caret {
+  flex: none;
+  font-size: 10px;
+}
+.pv-disclosure-value {
+  margin-left: auto;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--drift-fg-muted);
+}
+
+/* ── Studio panel switcher ───────────────────────────────────────────────
+   Sits between the stage and whichever panel is open. Sticky so that scrolling
+   a long slide editor never strands the user with no visible way back to
+   Export — the failure that made these two stack in the first place.
+
+   It sticks BELOW the tool tabs, which are sticky at top:0 in the same scroll
+   container. That offset has to equal their rendered height (10px padding + a
+   33px tab + 1px border); hard-coding it here would silently misalign the
+   moment anyone retunes .pg-tab's padding, so both read the same token. */
+.pv-studio-tabs {
+  position: sticky;
+  top: var(--pg-tabs-h);
+  z-index: 4; /* under .pg-tabs (5), so it tucks beneath rather than over */
+  padding: 6px 0;
+  background: var(--drift-bg);
+}
+
 /* Keep the tool tabs reachable while the panel scrolls — losing the way back to
    Text to Speech behind a long studio is its own kind of trap. */
 .pg-tabs {
@@ -3115,4 +3320,40 @@ html[data-theme='dark'] body {
 .pv-dirty.on {
   color: var(--drift-accent);
   opacity: 1;
+}
+
+/* ── Reduced motion ──────────────────────────────────────────────────────
+   The workbench surfaces (`pg-*` / `pv-*`) were the last ones still animating
+   unconditionally. Most of it is 120–200ms easing that nobody would miss, but
+   two are genuinely bad for a motion-sensitive user: the indeterminate progress
+   bar sweeps forever, and it is on screen for the WHOLE of a multi-minute model
+   download or synthesis — the longest-running animation in the extension.
+
+   The bar keeps its meaning without the sweep: it stays visibly filled and the
+   live message under it still reports the phase, so "something is happening" is
+   carried by the words rather than the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .pg-drop,
+  .pg-seg-btn,
+  .pg-bar-fill,
+  .pv-setup-summary,
+  .pv-disclosure,
+  .pv-thumb {
+    transition: none;
+  }
+
+  .pg-bar-fill.indet {
+    animation: none;
+    /* Fill the track instead of sweeping a 35% sliver across it — an
+       indeterminate bar frozen mid-sweep would read as stalled progress. */
+    width: 100%;
+    margin-left: 0;
+    opacity: 0.55;
+  }
+}
+
+/* The little ⟳ marking an animated colour effect chip. */
+.pv-fx-motion {
+  opacity: 0.6;
+  font-size: 0.9em;
 }

@@ -25,6 +25,7 @@ import type { TtsProvider } from './ttsProvider';
 import { prepareForTts } from './ttsSanitize';
 import { countTokens } from './chatContext';
 import { KOKORO_SAMPLE_RATE, readWavHeader } from './wav';
+import { GenerationGovernor, passthroughGovernor } from './generationGovernor';
 
 /** Coarse-grained phase for the progress UI. */
 export type BatchPhase = 'preparing' | 'synthesizing' | 'encoding' | 'finalizing' | 'done';
@@ -69,6 +70,10 @@ export type BatchOptions = {
   kbps?: number;
   onProgress?: (p: BatchProgress) => void;
   signal?: AbortSignal;
+  /** Thermal brake: pause + periodic cooldown. Shared with the slide-writing
+   *  loop by buildPresentation so the count is continuous. Omit for no throttle
+   *  (the plain TTS tool). */
+  governor?: GenerationGovernor;
 };
 
 /** One timed span of the MP3: which text plays from `start` to `end` seconds.
@@ -344,6 +349,61 @@ export function alignRawSegments(raw: string, batches: string[]): string[] {
   return batches.map((_, i) => raw.slice(points[i], points[i + 1]));
 }
 
+/** Per-section TTS decomposition — one entry per input section, in order. */
+export type SectionSpeech = {
+  /** 0-based index into the input `sectionTexts`. */
+  index: number;
+  /** Sanitised, sentence-grouped batches ready for the synthesizer. EMPTY when the
+   *  section has nothing speakable (a `---` rule, a heading that sanitises to ''). */
+  batches: string[];
+  /** Verbatim slices of THIS section's text that TILE it exactly
+   *  (`slices.join('') === sectionText`): one per batch when the section has
+   *  speakable content, or the whole section as a single silent slice when it does
+   *  not — so no character is lost and the slices still partition the section. */
+  slices: string[];
+};
+
+/**
+ * Split EACH section independently for narration, instead of splitting the whole
+ * document at once. This is the "bulletproof per slide" property: because a batch
+ * is formed WITHIN one section, no synthesis batch — and therefore no transcript
+ * segment — can ever straddle a slide boundary. Slide cuts then land exactly on
+ * batch boundaries, with none of the majority-overlap arbitration a global split
+ * forces onto the slide↔audio merge.
+ *
+ * It REUSES the whole-document splitters ({@link splitIntoBatchesBySentences} et al.)
+ * and {@link alignRawSegments} unchanged — a section is chopped identically to how
+ * it would be inside the global string; only the boundary handling differs. Two
+ * losslessness guarantees hold, and are pinned by the fixture tests:
+ *   • per section — result[i].slices.join('')          === sectionTexts[i]
+ *   • globally    — result.flatMap(r => r.slices).join('') === sectionTexts.join('')
+ * so the concatenated slices reproduce `speechSourceFor(sections)` exactly.
+ *
+ * Feed it the sections' `text` (asset-free), NEVER `raw`: a base64 asset line must
+ * not reach the synthesizer. For an asset-free section the two are identical anyway.
+ */
+export function splitSectionsForSpeech(
+  sectionTexts: string[],
+  mode: SplitMode = 'sentence',
+  budget?: number,
+): SectionSpeech[] {
+  const splitOne = (text: string): string[] =>
+    mode === 'char'
+      ? splitIntoBatches(text, budget ?? DEFAULT_BATCH_CHARS)
+      : mode === 'token'
+        ? splitIntoBatchesByTokens(text, budget ?? DEFAULT_BATCH_TOKENS)
+        : splitIntoBatchesBySentences(text, budget ?? DEFAULT_BATCH_TOKENS);
+
+  return sectionTexts.map((text, index) => {
+    const batches = splitOne(text);
+    // alignRawSegments tiles `text` across the batches' first-word offsets, so its
+    // slices already reproduce `text`. When nothing is speakable it returns [] —
+    // but those characters are still this slide's, so keep them as one silent slice.
+    const slices = batches.length ? alignRawSegments(text, batches) : text ? [text] : [];
+    return { index, batches, slices };
+  });
+}
+
 /** Extract mono 16-bit PCM from a 44-byte-header WAV as an Int16Array. `slice()`
  *  copies into a fresh, 2-byte-aligned buffer so the Int16 view is always valid
  *  regardless of the source Uint8Array's byteOffset. */
@@ -354,39 +414,45 @@ function wavToInt16(wav: Uint8Array): Int16Array {
   return new Int16Array(pcmBytes.buffer, 0, pcmBytes.byteLength >> 1);
 }
 
+/** Split `text` into synthesis batches by the requested mode (all synchronous). */
+function splitByMode(text: string, mode: SplitMode, opts: BatchOptions): string[] {
+  return mode === 'sentence'
+    ? splitIntoBatchesBySentences(text, opts.batchTokens ?? DEFAULT_BATCH_TOKENS)
+    : mode === 'token'
+      ? splitIntoBatchesByTokens(text, opts.batchTokens ?? DEFAULT_BATCH_TOKENS)
+      : splitIntoBatches(text, opts.batchChars ?? DEFAULT_BATCH_CHARS);
+}
+
 /**
- * Synthesise `text` to a single MP3, batching so it scales to whole files.
+ * The shared batch→MP3 core: synthesise a PRE-SPLIT list of batches through ONE
+ * gapless encoder, and map each batch back to its verbatim slice of `rawSource`
+ * for the transcript. Every caller funnels through here, so encoding, progress,
+ * cancellation, and transcript semantics are identical no matter HOW the batches
+ * were chosen — flat ({@link synthesizeToMp3}) or per-section
+ * ({@link synthesizeSectionsToMp3}). The only thing a caller controls is the batch
+ * boundaries.
  *
- * One {@link Mp3Encoder} spans every batch, so the output is one continuous,
- * gapless MP3 rather than concatenated clips. Progress is reported per batch and
- * the run is fully cancellable via `opts.signal`. Fails hard (rejects) on a
- * synth error so the UI can surface it — a half-file MP3 is never returned.
+ * PRECONDITION: `rawSegments[i]` is the verbatim source slice batch `i` was
+ * synthesised from, 1:1 with `batches`, and the slices tile the source in order —
+ * so `transcript.map(s => s.raw).join('')` reproduces it exactly. That equality is
+ * the timing model's foundation; the caller owns how the slices are cut (globally
+ * via {@link alignRawSegments}, or per-section so none crosses a slide).
  */
-export async function synthesizeToMp3(
-  text: string,
+async function synthesizeBatchesToMp3(
+  batches: string[],
+  rawSegments: string[],
   provider: TtsProvider,
   opts: BatchOptions = {},
 ): Promise<BatchResult> {
   const { voice, speed, signal } = opts;
-  const mode: SplitMode = opts.mode ?? 'char';
   const kbps = opts.kbps ?? DEFAULT_MP3_KBPS;
   const report = opts.onProgress ?? (() => {});
+  // The thermal brake. Each audio batch is one heavy GPU unit; the SAME governor
+  // is shared with the slide-writing loop so a deck build cools on the combined
+  // count, not per-stage. Defaults to a passthrough for the plain TTS tool.
+  const governor = opts.governor ?? passthroughGovernor();
 
-  throwIfAborted(signal);
-  report({ phase: 'preparing', message: 'Preparing text…', fraction: 0 });
-
-  // Dispatch to the selected splitter (all synchronous).
-  const batches =
-    mode === 'sentence'
-      ? splitIntoBatchesBySentences(text, opts.batchTokens ?? DEFAULT_BATCH_TOKENS)
-      : mode === 'token'
-        ? splitIntoBatchesByTokens(text, opts.batchTokens ?? DEFAULT_BATCH_TOKENS)
-        : splitIntoBatches(text, opts.batchChars ?? DEFAULT_BATCH_CHARS);
   if (batches.length === 0) throw new Error('Nothing to speak — the input is empty after cleanup.');
-
-  // Map each cleaned batch back to its verbatim slice of the raw input (for the
-  // transcript). Pure post-step — the splitting above is unchanged.
-  const rawSegments = alignRawSegments(text, batches);
 
   // The encoder + sample rate are created on the first batch, once we know the
   // model's real sample rate (24 kHz, but read it rather than assume).
@@ -410,6 +476,10 @@ export async function synthesizeToMp3(
 
   for (let i = 0; i < batches.length; i++) {
     throwIfAborted(signal);
+    // Thermal gate BEFORE the synth: blocks while paused, and inserts the
+    // cooldown when the shared unit count crosses the interval. Throws
+    // AbortError on cancel-while-paused/cooling, which propagates like any abort.
+    await governor.gate(signal);
     const batchIndex = i + 1;
     report({
       phase: 'synthesizing',
@@ -424,6 +494,7 @@ export async function synthesizeToMp3(
     // re-sanitise — the batches already preserved them, so the two must agree.
     const res = await provider.synthesize({ text: batches[i], voice, speed, signal, preserveNumbers: true });
     throwIfAborted(signal);
+    governor.unitDone(); // one audio batch = one heavy unit
 
     usedVoice = res.voice;
     spokenParts.push(res.spoken);
@@ -479,4 +550,99 @@ export async function synthesizeToMp3(
     spoken: spokenParts.join(' '),
     transcript,
   };
+}
+
+/**
+ * Synthesise `text` to a single MP3, batching so it scales to whole files.
+ *
+ * One {@link Mp3Encoder} spans every batch, so the output is one continuous,
+ * gapless MP3 rather than concatenated clips. Progress is reported per batch and
+ * the run is fully cancellable via `opts.signal`. Fails hard (rejects) on a
+ * synth error so the UI can surface it — a half-file MP3 is never returned.
+ *
+ * This is the WHOLE-STRING path (the Playground's text-to-speech export). A deck
+ * wants {@link synthesizeSectionsToMp3} instead, so batches never cross a slide.
+ */
+export async function synthesizeToMp3(
+  text: string,
+  provider: TtsProvider,
+  opts: BatchOptions = {},
+): Promise<BatchResult> {
+  // Sentence boundaries by default. Every mode enforces the same spoken-token
+  // ceiling, so this isn't about safety — it's that a batch break is an audible
+  // seam, and 'char' puts those seams wherever the budget happens to run out,
+  // which lands mid-clause. Splitting on sentences means the seam falls where a
+  // human would pause anyway. It also makes the transcript segments (and, for a
+  // deck, the slide cuts) line up with real sentences.
+  const mode: SplitMode = opts.mode ?? 'sentence';
+  throwIfAborted(opts.signal);
+  (opts.onProgress ?? (() => {}))({ phase: 'preparing', message: 'Preparing text…', fraction: 0 });
+  const batches = splitByMode(text, mode, opts);
+  // Map each cleaned batch back to its verbatim slice of the whole input.
+  return synthesizeBatchesToMp3(batches, alignRawSegments(text, batches), provider, opts);
+}
+
+/**
+ * Synthesise a deck's sections to a single MP3, splitting EACH section on its own
+ * so no synthesis batch — and therefore no transcript segment — ever spans a slide
+ * boundary. This is the deck path, and it is what makes the slide↔audio timing
+ * exact by construction rather than by arithmetic luck: a section's first batch
+ * begins a fresh segment at that section's first spoken word, so the section's
+ * start time IS the cumulative audio duration of every section before it. The
+ * whole-document splitter would instead let one sentence-batch carry the tail of
+ * one slide and the head of the next, forcing the alignment to arbitrate.
+ *
+ * The result is the SAME {@link BatchResult} as {@link synthesizeToMp3}: one
+ * gapless MP3, and a transcript whose `raw` slices still tile the joined section
+ * text exactly (`transcript.map(s => s.raw).join('') === sectionTexts.join('')`),
+ * so `verifyAlignment` / `alignSectionsToAudio` consume it unchanged. Pass the
+ * sections' `text` (asset-free) — NEVER `raw` — so a base64 blob is never spoken.
+ *
+ * Crucially the raw slices come from the PER-SECTION split, not a second global
+ * `alignRawSegments` pass: that keeps each slice strictly inside its own section,
+ * so no segment can carry a spoken word from two slides even when the sanitiser
+ * drops or reshapes a token at a boundary (which a global re-alignment can drift
+ * over). A fully silent section (a `---`, a bare heading) contributes no batch;
+ * its word-FREE text is folded into a neighbouring slice so the transcript still
+ * tiles the source without inventing a soundless segment.
+ */
+export async function synthesizeSectionsToMp3(
+  sectionTexts: string[],
+  provider: TtsProvider,
+  opts: BatchOptions = {},
+): Promise<BatchResult> {
+  const mode: SplitMode = opts.mode ?? 'sentence';
+  throwIfAborted(opts.signal);
+  (opts.onProgress ?? (() => {}))({ phase: 'preparing', message: 'Preparing text…', fraction: 0 });
+
+  const budget = mode === 'char' ? (opts.batchChars ?? DEFAULT_BATCH_CHARS) : (opts.batchTokens ?? DEFAULT_BATCH_TOKENS);
+  const speech = splitSectionsForSpeech(sectionTexts, mode, budget);
+
+  // Lay the per-section batches end to end, pairing each with its OWN section's
+  // verbatim slice (1:1). A silent section has slices but no batch; since its text
+  // holds no speakable characters, fold it into the previous segment's slice —
+  // or, if it leads the deck, hold it for the first real segment. Either way the
+  // slices still concatenate to the joined section text, and no word crosses a slide.
+  const batches: string[] = [];
+  const rawSegments: string[] = [];
+  let lead = '';
+  for (const sec of speech) {
+    if (!sec.batches.length) {
+      const silentText = sec.slices.join('');
+      if (rawSegments.length) rawSegments[rawSegments.length - 1] += silentText;
+      else lead += silentText;
+      continue;
+    }
+    const firstOfSection = rawSegments.length;
+    sec.batches.forEach((batch, j) => {
+      batches.push(batch);
+      rawSegments.push(sec.slices[j] ?? '');
+    });
+    if (lead) {
+      rawSegments[firstOfSection] = lead + rawSegments[firstOfSection];
+      lead = '';
+    }
+  }
+
+  return synthesizeBatchesToMp3(batches, rawSegments, provider, opts);
 }

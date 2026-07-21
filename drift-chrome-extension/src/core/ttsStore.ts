@@ -85,9 +85,11 @@ export async function ensureTts(onProgress?: (p: AcquireProgress) => void): Prom
 export async function downloadTts(
   onProgress?: (p: AcquireProgress) => void,
   factory: RuntimeFactory = defaultRuntimeFactory,
+  signal?: AbortSignal,
 ): Promise<AcquireResult> {
   const log = onProgress ?? (() => {});
 
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   if (!(await isKokoroGlueReachable())) {
     throw new Error('WebAssembly unavailable — no on-device voice');
   }
@@ -109,8 +111,14 @@ export async function downloadTts(
   };
 
   const { ttsUrl } = await getSettings();
-  const rt = await loadKokoroRuntime(ttsUrl, factory, onTick);
+  const rt = await loadKokoroRuntime(ttsUrl, factory, onTick, signal);
   rt.free(); // we only wanted the download/cache warm; release the worker
+
+  // A cancel that lands between the model finishing and here must NOT record the
+  // acquisition — the settings flag is what every `isTtsAvailable` check reads,
+  // and writing it after an abort would claim a model the user stopped waiting
+  // for. (The bytes are cached either way; the next attempt short-circuits.)
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   let bytes = 0;
   for (const t of totals.values()) bytes += t;
@@ -144,7 +152,8 @@ export async function loadKokoroRuntime(
   ttsUrl?: string,
   factory: RuntimeFactory = defaultRuntimeFactory,
   onProgress?: (p: RuntimeProgress) => void,
+  signal?: AbortSignal,
 ): Promise<KokoroRuntime> {
   const assets = await resolveTtsAssets(ttsUrl);
-  return factory(assets, onProgress);
+  return factory(assets, onProgress, signal);
 }
