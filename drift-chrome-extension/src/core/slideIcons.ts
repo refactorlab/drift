@@ -68,8 +68,13 @@ export function svgToDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-/** The subset of `fetch` this module needs — injected so tests need no network. */
-export type FetchLike = (input: string) => Promise<{ ok: boolean; status: number; text(): Promise<string>; json(): Promise<unknown> }>;
+/** The subset of `fetch` this module needs — injected so tests need no network.
+ *  The second arg mirrors `fetch`'s init so the abort signal reaches the real
+ *  request; fakes are free to ignore it. */
+export type FetchLike = (
+  input: string,
+  init?: { signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; text(): Promise<string>; json(): Promise<unknown> }>;
 
 export interface IconLibraryOptions {
   fetchImpl?: FetchLike;
@@ -88,10 +93,19 @@ export class IconLibrary {
   /** icon name → markup, so two keywords resolving to `shield` share one fetch. */
   private readonly byName = new Map<string, Promise<string | null>>();
   private readonly fetchImpl: FetchLike;
+  private readonly signal?: AbortSignal;
 
   constructor(opts: IconLibraryOptions = {}) {
     this.fetchImpl =
-      opts.fetchImpl ?? ((input: string) => fetch(input) as unknown as ReturnType<FetchLike>);
+      opts.fetchImpl ??
+      ((input: string, init?: { signal?: AbortSignal }) =>
+        fetch(input, init) as unknown as ReturnType<FetchLike>);
+    this.signal = opts.signal;
+  }
+
+  /** Aborted? Throw the canonical DOMException so the build treats it as cancel. */
+  private throwIfAborted(): void {
+    if (this.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   }
 
   /** Fetch one icon's markup by exact lucide name. null if it doesn't exist. */
@@ -100,13 +114,19 @@ export class IconLibrary {
     if (hit) return hit;
     const p = (async () => {
       try {
-        const res = await this.fetchImpl(`${API}/${PREFIX}:${encodeURIComponent(name)}.svg`);
+        const res = await this.fetchImpl(`${API}/${PREFIX}:${encodeURIComponent(name)}.svg`, {
+          signal: this.signal,
+        });
         if (!res.ok) return null;
         const svg = await res.text();
         // Iconify answers a miss with 404, but also guards against an HTML error
         // page being cached as if it were artwork.
         return svg.includes('<svg') ? svg : null;
       } catch {
+        // An abort lands here as a plain rejection. Left alone it would read as
+        // "this icon doesn't exist" and the caller would walk on to the next
+        // fallback — turning a cancel into MORE requests. Re-throw it instead.
+        this.throwIfAborted();
         return null;
       }
     })();
@@ -117,12 +137,16 @@ export class IconLibrary {
   /** Ask Iconify's search which lucide icon best matches a word. */
   private async searchName(query: string): Promise<string | null> {
     try {
-      const res = await this.fetchImpl(`${API}/search?query=${encodeURIComponent(query)}&prefix=${PREFIX}&limit=1`);
+      const res = await this.fetchImpl(
+        `${API}/search?query=${encodeURIComponent(query)}&prefix=${PREFIX}&limit=1`,
+        { signal: this.signal },
+      );
       if (!res.ok) return null;
       const data = (await res.json()) as { icons?: string[] };
       const first = data?.icons?.[0];
       return first ? first.replace(`${PREFIX}:`, '') : null;
     } catch {
+      this.throwIfAborted(); // a cancel must not look like "no match" — see fetchByName
       return null;
     }
   }
@@ -152,7 +176,10 @@ export class IconLibrary {
     if (hit) return hit;
 
     const p = (async () => {
+      // The chain is up to ~6 sequential round-trips per keyword, so check
+      // between candidates rather than only at the start.
       for (const candidate of [keyword, ...fallbacks, ...GENERIC_FALLBACKS]) {
+        this.throwIfAborted();
         const found = await this.tryKeyword(candidate);
         if (found) return found;
       }

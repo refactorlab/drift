@@ -36,7 +36,9 @@ export interface KokoroRuntime {
   /** Synthesize `text`. `voice` is the Kokoro voice NAME (e.g. `af_heart`); the
    *  legacy `sid` is accepted for the sherpa contract but kokoro-js uses names. */
   synthesize(text: string, opts: { sid: number; voice?: string; speed?: number }): Promise<KokoroPcm>;
-  /** Release the engine — terminates the worker thread. */
+  /** Release the engine — terminates the worker thread, killing any inference
+   *  that is still running on it. Safe to call while a synth is in flight: the
+   *  pending promise rejects with an AbortError rather than hanging forever. */
   free(): void;
 }
 
@@ -58,10 +60,13 @@ export type RuntimeProgress = {
 
 /** Builds a runtime from resolved assets. Injected so tests use a fake. The
  *  optional `onProgress` streams the model DOWNLOAD (first load fetches ~92 MB
- *  from the Hub then CacheStorage serves it offline). */
+ *  from the Hub then CacheStorage serves it offline); `signal` aborts that
+ *  download — without it a cancel can only stop updating the progress bar while
+ *  the bytes keep arriving. */
 export type RuntimeFactory = (
   assets: KokoroAssets,
   onProgress?: (p: RuntimeProgress) => void,
+  signal?: AbortSignal,
 ) => Promise<KokoroRuntime>;
 
 /** chrome.runtime.getURL when in an extension; a plain path otherwise (tests). */
@@ -79,13 +84,24 @@ function extUrl(path: string): string {
  * reuses it. Isolated and defensive — an init/synth failure rejects and the
  * caller treats it as "engine unavailable → system voice".
  */
-export const defaultRuntimeFactory: RuntimeFactory = async (_assets, onProgress) => {
+export const defaultRuntimeFactory: RuntimeFactory = async (_assets, onProgress, signal) => {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const worker = new Worker(new URL('./ttsWorker.ts', import.meta.url), { type: 'module' });
 
   // Block on first model load so isAvailable()/the first synth reflects reality.
   // The first load DOWNLOADS the model from the Hub (then CacheStorage serves it
   // offline) — progress is forwarded to onProgress so Settings can show a bar.
   await new Promise<void>((resolve, reject) => {
+    // The fetch that pulls the ~92 MB lives INSIDE the worker (transformers.js
+    // owns it), so there is no request handle out here to abort. Terminating
+    // the thread is the cancel: it drops the sockets and frees the decode work
+    // with it. Whatever partial data CacheStorage already committed survives,
+    // so a later retry resumes from a warm cache rather than starting over.
+    const onAbort = () => {
+      worker.removeEventListener('message', onInit);
+      worker.terminate();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
     const onInit = (e: MessageEvent<TtsWorkerMessage>) => {
       if (e.data.type === 'progress') {
         onProgress?.({
@@ -96,16 +112,20 @@ export const defaultRuntimeFactory: RuntimeFactory = async (_assets, onProgress)
           total: e.data.total,
         });
       } else if (e.data.type === 'ready') {
+        signal?.removeEventListener('abort', onAbort);
         worker.removeEventListener('message', onInit);
         resolve();
       } else if (e.data.type === 'init-error') {
+        signal?.removeEventListener('abort', onAbort);
         worker.removeEventListener('message', onInit);
         worker.terminate();
         reject(new Error(e.data.message));
       }
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     worker.addEventListener('message', onInit);
     worker.onerror = (ev) => {
+      signal?.removeEventListener('abort', onAbort);
       worker.terminate();
       reject(new Error(ev.message || 'tts worker crashed during init'));
     };
@@ -150,6 +170,13 @@ export const defaultRuntimeFactory: RuntimeFactory = async (_assets, onProgress)
       });
     },
     free() {
+      // Terminating kills the thread mid-inference, so the worker will never
+      // post a `result` for anything still queued. Settle those promises here
+      // or every in-flight caller waits forever on a worker that no longer
+      // exists — the exact hang this used to cause on a mid-synth crash.
+      const err = new DOMException('Aborted', 'AbortError');
+      for (const reject of pending.values()) reject(err);
+      pending.clear();
       worker.terminate();
     },
   };

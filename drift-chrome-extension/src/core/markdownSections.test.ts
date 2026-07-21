@@ -69,6 +69,31 @@ describe('parseUnits — heading detection & levels', () => {
     expect(parseUnits('**10.2.1 Cannabis Samples:**\n\nBody.')[0].level).toBe(3);
   });
 
+  it('treats an UNNUMBERED whole-line bold as a WEAK heading (level 3), not a subsection', () => {
+    // The 552-slide bug: `**Craft Cannabis**`, `**Response**`, `**Never**` are
+    // inline LABELS, not numbered subsections. As level-2 headings they each
+    // forced a section break at the default hardBreakLevel:2. They must be weak
+    // (level 3) so they pack into their numbered parent instead.
+    expect(parseUnits('**Craft Cannabis**\n\nSome body.')[0].level).toBe(3);
+    expect(parseUnits('**Response**\n\nDo the thing.')[0].level).toBe(3);
+    // A NUMBER still wins — real subsections stay level 2.
+    expect(parseUnits('**1.3 Craft Cannabis**\n\nBody.')[0].level).toBe(2);
+  });
+
+  it('does not explode a numbered subsection full of bold labels into many sections', () => {
+    // One numbered subsection with three bold labels under it, all small: it must
+    // stay ONE section (the labels pack in), not four.
+    const md =
+      '**4.3 Flower Fundamentals**\n\nIntro line.\n\n' +
+      '**Craft Cannabis**\n\nSmaller batches.\n\n' +
+      '**Value Cannabis**\n\nLarger runs.\n\n' +
+      '**The Right Choice**\n\nDepends on the customer.\n';
+    const secs = splitMarkdownSections(md, { maxTokens: 250, hardBreakLevel: 2 });
+    expect(secs).toHaveLength(1);
+    expect(secs[0].text).toContain('Craft Cannabis');
+    expect(secs[0].text).toContain('The Right Choice');
+  });
+
   it('does NOT treat a long `#### paragraph` as a heading (length guard)', () => {
     // Regression: a `####` line that is actually a 30-word paragraph (fixture L37).
     const md =
@@ -354,5 +379,88 @@ describe('Policy Handbook fixture — end-to-end contract', () => {
       expect(s.endLine).toBeGreaterThanOrEqual(s.startLine);
     }
     for (let i = 1; i < secs.length; i++) expect(secs[i].startLine).toBeGreaterThanOrEqual(secs[i - 1].startLine);
+  });
+});
+
+// The two round-trips, on the two LARGEST documents we ship (~90k and ~109k chars).
+// `text` is the asset-free spoken/prompt view; `raw` is the byte-exact original,
+// asset lines and all. The distinction is invisible on a document with no assets —
+// so it is pinned on the handbook, which carries a ~21.7k-char base64 blob, AND on
+// the booklet, which carries none (there `raw`, `text` and the file are identical).
+describe.each([
+  { name: 'Policy Handbook', file: 'src/core/__fixtures__/Policy Hand Book Draft .md', hasAssets: true },
+  { name: 'Flamingo booklet', file: 'src/core/__fixtures__/WELCOME TO FLAMINGO PLUS booklet.md', hasAssets: false },
+])('$name — raw is the byte-exact round-trip', ({ file, hasAssets }) => {
+  const md = readFileSync(file, 'utf8');
+  const secs = splitMarkdownSections(md, { maxTokens: DEFAULT_SECTION_TOKENS });
+
+  it('LOSSLESS: sections.map(s => s.raw).join("") reproduces the file EXACTLY', () => {
+    expect(secs.map((s) => s.raw).join('')).toBe(md);
+  });
+
+  it("text stays the asset-free view: join('') === the source minus its asset lines", () => {
+    expect(secs.map((s) => s.text).join('')).toBe(stripAssetLines(md));
+  });
+
+  it('raw tiles the document with no gaps or overlaps', () => {
+    // Each raw picks up exactly where the previous ended, first covers the head,
+    // last covers the tail — the definition of a gapless partition.
+    let cursor = 0;
+    for (const s of secs) {
+      expect(md.startsWith(s.raw, cursor)).toBe(true);
+      cursor += s.raw.length;
+    }
+    expect(cursor).toBe(md.length);
+  });
+
+  it("every section's text is contained verbatim in its own raw", () => {
+    for (const s of secs) expect(s.raw).toContain(s.text);
+  });
+
+  it(`raw ${hasAssets ? 'CARRIES' : 'has no'} embedded asset the text dropped`, () => {
+    const rawAll = secs.map((s) => s.raw).join('');
+    const textAll = secs.map((s) => s.text).join('');
+    if (hasAssets) {
+      // The base64 blob lives in raw and only raw — proving the two views diverge
+      // exactly on the asset, and that text is the safe one to narrate.
+      expect(rawAll).toContain('base64');
+      expect(textAll).not.toContain('base64');
+      expect(rawAll.length).toBeGreaterThan(textAll.length + 20000);
+    } else {
+      // No assets → raw, text and the file are one and the same.
+      expect(rawAll).toBe(textAll);
+      expect(rawAll).toBe(md);
+    }
+  });
+});
+
+// Regression for the 552-slide report: the Flamingo booklet is written with
+// bold used for BOTH numbered subsections AND hundreds of inline labels. Before
+// the WEAK_HEADING_LEVEL fix, every label was a level-2 heading and forced its
+// own section at the default hardBreakLevel:2 — 552 sections, most of them a few
+// words long. The doc genuinely has ~191 numbered subsections, so a real deck is
+// large — but it must reflect the SUBSECTIONS, not the labels.
+describe('Flamingo booklet — bold labels do not each become a section', () => {
+  const md = readFileSync('src/core/__fixtures__/WELCOME TO FLAMINGO PLUS booklet.md', 'utf8');
+  const balanced = splitMarkdownSections(md, { maxTokens: 250, hardBreakLevel: 2 });
+
+  it('produces a section count that tracks the ~191 numbered subsections, not the 700+ bold lines', () => {
+    // Comfortably under the old 552, and above the subsection count (long
+    // subsections still split by the token budget). The band is wide on purpose
+    // — this pins "no label explosion", not an exact number.
+    expect(balanced.length).toBeGreaterThan(150);
+    expect(balanced.length).toBeLessThan(320);
+  });
+
+  it('is not dominated by tiny few-word sections (the label-explosion signature)', () => {
+    const tiny = balanced.filter((s) => s.tokens < 40).length;
+    // Was 356/552 ≈ 65% before the fix; a healthy deck is a small minority.
+    expect(tiny / balanced.length).toBeLessThan(0.25);
+  });
+
+  it('coarse collapses it toward one slide per section group', () => {
+    const coarse = splitMarkdownSections(md, { maxTokens: 500, hardBreakLevel: 1 });
+    expect(coarse.length).toBeLessThan(balanced.length);
+    expect(coarse.length).toBeLessThan(120);
   });
 });

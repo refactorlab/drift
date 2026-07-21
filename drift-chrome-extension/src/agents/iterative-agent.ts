@@ -158,6 +158,10 @@ export async function runIterativeAgent(opts: IterativeAgentOpts): Promise<Itera
   }
 
   // ── ONE answer generation over {architecture + (summarized) files + question} ──
+  // Deliberately NOT gated on `signal.aborted`: this agent's contract is that it
+  // always comes back with an answer, and an abort only means "stop READING
+  // files, answer from what you have" (see the abort test). The signal still
+  // goes into `generate` below, so the generation itself is interruptible.
   progress('answering…');
   const answer = (await brain.generate(answerMessages(architecture, question, reads, lens, omitted, opts.answerFormat), { signal })).trim();
   // Ground the answer: flag any file PATHS it cited that aren't in the PR's

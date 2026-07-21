@@ -310,11 +310,34 @@ export function DeckPlayer({ doc, soundEnabled = false, autoPlay = false }: { do
         <button className="dp-play" aria-label={playing ? 'Pause' : 'Play'} onClick={() => (playing ? pause() : void play())}>
           {status === 'loading' ? '…' : playing ? '❚❚' : '▶'}
         </button>
+        {/* `role="slider"` is a promise of keyboard operability; without a tab
+            stop and arrow keys it only LOOKS like a control to assistive tech
+            while being mouse-only in practice. The scrub seeks slide-by-slide,
+            so the arrows step slides — which is also what Home/End mean here. */}
         <div
           className="dp-scrub"
           role="slider"
+          tabIndex={0}
+          aria-label="Seek through the deck"
           aria-valuenow={Math.round(elapsed / 1000)}
+          aria-valuemin={0}
           aria-valuemax={Math.round(totalMs / 1000)}
+          aria-valuetext={`${fmtClock(elapsed)} of ${fmtClock(totalMs)} — slide ${cur + 1} of ${slides.length}`}
+          onKeyDown={(e) => {
+            const to =
+              e.key === 'ArrowRight' || e.key === 'ArrowUp'
+                ? cur + 1
+                : e.key === 'ArrowLeft' || e.key === 'ArrowDown'
+                  ? cur - 1
+                  : e.key === 'Home'
+                    ? 0
+                    : e.key === 'End'
+                      ? slides.length - 1
+                      : null;
+            if (to == null) return;
+            e.preventDefault(); // arrows would otherwise scroll the report behind it
+            jump(Math.max(0, Math.min(slides.length - 1, to)));
+          }}
           onClick={(e) => {
             const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
             const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));

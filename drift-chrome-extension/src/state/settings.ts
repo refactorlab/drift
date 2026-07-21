@@ -83,6 +83,12 @@ export interface Settings {
   ollamaBaseUrl?: string;
   /** The installed Ollama model to use (chosen from /api/tags in Settings). */
   ollamaModel?: string;
+  /** Presentation build — OVERHEATING GUARD. After this many heavy units (slides
+   *  written + audio batches), the build pauses to let the GPU cool. 0 disables.
+   *  Default 50. See GenerationGovernor. */
+  deckCooldownEvery?: number;
+  /** How long each cooldown lasts, seconds. Default 45. */
+  deckCooldownSeconds?: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {

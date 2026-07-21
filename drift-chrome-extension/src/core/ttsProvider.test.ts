@@ -98,3 +98,84 @@ describe('KokoroWasmTtsProvider', () => {
     await expect(provider.synthesize({ text: 'hello.', signal: ac.signal })).rejects.toThrow(/abort/i);
   });
 });
+
+// A real Kokoro synthesis is ONE uninterruptible ONNX call: the only way to stop
+// it is to terminate the worker running it. These cover that contract — a fake
+// whose synthesize NEVER settles stands in for an inference still grinding away.
+describe('KokoroWasmTtsProvider — cancelling mid-synthesis', () => {
+  /** A runtime whose synthesize never settles — an inference still grinding. */
+  function hangingRuntime() {
+    const freed = vi.fn();
+    let enter!: () => void;
+    // Resolves once the provider is genuinely INSIDE the synth. Aborting before
+    // that point would be caught by the provider's pre-flight guard instead, so
+    // the test would pass without exercising the kill path at all.
+    const started = new Promise<void>((r) => (enter = r));
+    return {
+      freed,
+      started,
+      runtime: {
+        synthesize: () => {
+          enter();
+          return new Promise<never>(() => {});
+        },
+        free: freed,
+      } as unknown as KokoroRuntime,
+    };
+  }
+
+  it('rejects as soon as the signal fires, without waiting for the inference', async () => {
+    const { runtime, started } = hangingRuntime();
+    const provider = createTtsProvider(async () => runtime);
+    const ac = new AbortController();
+
+    const pending = provider.synthesize({ text: 'hello.', signal: ac.signal });
+    await started;
+    ac.abort();
+
+    await expect(pending).rejects.toThrow(/abort/i);
+  });
+
+  it('terminates the engine so the inference stops burning CPU/GPU', async () => {
+    const { runtime, freed, started } = hangingRuntime();
+    const provider = createTtsProvider(async () => runtime);
+    const ac = new AbortController();
+
+    const pending = provider.synthesize({ text: 'hello.', signal: ac.signal });
+    await started;
+    ac.abort();
+    await expect(pending).rejects.toThrow(/abort/i);
+
+    expect(freed).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebuilds a fresh engine on the next call — a cancel must not wedge the provider', async () => {
+    const { runtime, started } = hangingRuntime();
+    const load = vi
+      .fn<() => Promise<KokoroRuntime>>()
+      .mockResolvedValueOnce(runtime)
+      .mockResolvedValueOnce(fakeRuntime());
+    const provider = createTtsProvider(load);
+    const ac = new AbortController();
+
+    const pending = provider.synthesize({ text: 'hello.', signal: ac.signal });
+    await started;
+    ac.abort();
+    await expect(pending).rejects.toThrow(/abort/i);
+
+    // The killed runtime must not be handed out again.
+    const res = await provider.synthesize({ text: 'second.' });
+    expect(res.durationSeconds).toBeGreaterThan(0);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not terminate the engine on a clean synthesis', async () => {
+    const rt = fakeRuntime();
+    const freed = vi.spyOn(rt, 'free');
+    const provider = createTtsProvider(async () => rt);
+    const ac = new AbortController();
+
+    await provider.synthesize({ text: 'hello.', signal: ac.signal });
+    expect(freed).not.toHaveBeenCalled();
+  });
+});

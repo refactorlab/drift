@@ -31,6 +31,38 @@
   box-sizing: border-box;
 }
 
+/* ── Focus ────────────────────────────────────────────────────────────────
+   ONE focus treatment for every control, defined once.
+
+   Before this, four components styled their own focus ring and everything else
+   — every .btn, .iconbtn, segment, tab, text input and select — fell back to
+   the UA default. That default is a thin blue outline computed against the
+   PAGE, so on the accent-filled primary button and the elevated panels it
+   ranged from low-contrast to invisible: a keyboard user could tab through the
+   panel with no reliable idea of where they were (WCAG 2.4.7).
+
+   `:focus-visible`, not `:focus`, so a mouse click never paints a ring the
+   pointer user didn't ask for. The offset keeps it clear of the control's own
+   border, and it is drawn in the accent so it reads as "here" against both
+   themes. Individual components may still override it; they inherit by
+   default rather than by being remembered. */
+.drift-root :focus-visible {
+  outline: 2px solid var(--drift-accent);
+  outline-offset: 2px;
+  /* Outlines follow border-radius in every engine this ships to (Chromium),
+     so a rounded button gets a rounded ring rather than a boxy one. */
+  border-radius: inherit;
+}
+
+/* Controls sitting flush against a panel edge have no room for a 2px offset —
+   the ring would be clipped by the scroll container. Tuck it inside instead. */
+.drift-root .drift-scroll > :focus-visible,
+.drift-root textarea:focus-visible,
+.drift-root select:focus-visible,
+.drift-root input[type='text']:focus-visible {
+  outline-offset: 0;
+}
+
 .drift-panel {
   background: var(--drift-bg);
   color: var(--drift-fg);

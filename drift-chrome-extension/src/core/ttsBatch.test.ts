@@ -2,9 +2,11 @@ import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   synthesizeToMp3,
+  synthesizeSectionsToMp3,
   splitIntoBatches,
   splitIntoBatchesByTokens,
   splitIntoBatchesBySentences,
+  splitSectionsForSpeech,
   alignRawSegments,
   estimateSpokenTokens,
   DEFAULT_BATCH_CHARS,
@@ -434,6 +436,21 @@ describe('synthesizeToMp3', () => {
     expect(res.batchCount).toBe(1);
   });
 
+  // A batch boundary is an audible seam, so it belongs on a sentence end rather
+  // than wherever a character budget runs out. Every entry point agrees on this
+  // now — the tools, buildPresentation, and this fallback.
+  it('defaults to sentence mode when no mode is given', async () => {
+    const provider = fakeProvider();
+    // Long enough that char mode would split mid-sentence at DEFAULT_BATCH_CHARS
+    // while the sentence splitter breaks only between sentences.
+    const text = Array.from({ length: 40 }, (_, i) => `Sentence number ${i} carries a few words along.`).join(' ');
+    const res = await synthesizeToMp3(text, provider);
+
+    expect(res.batchCount).toBeGreaterThan(1);
+    // Every batch the provider was handed ends on sentence-final punctuation.
+    for (const text of provider.calls) expect(text.trim()).toMatch(/[.!?]$/);
+  });
+
   it('supports token mode end-to-end (produces one MP3 via the tiktoken splitter)', async () => {
     const provider = fakeProvider();
     const text = Array.from({ length: 15 }, (_, i) => `Token mode sentence ${i} carries some words.`).join(' ');
@@ -476,5 +493,148 @@ describe('synthesizeToMp3', () => {
       expect(typeof s.raw).toBe('string');
     }
     expect(res.transcript.map((s) => s.raw).join('')).toBe(text);
+  });
+});
+
+describe('synthesizeSectionsToMp3 (the deck path — per-section batching)', () => {
+  // Words of each section, for the no-straddle check. Two sections never share a
+  // word here, so a batch's words pinpoint exactly one section.
+  const wordsOf = (s: string) => (s.toLowerCase().match(/[a-z0-9]+/g) ?? []);
+
+  // DISJOINT vocabularies — no two sections share a word — so a batch's words
+  // pinpoint exactly one section with no shared-function-word ambiguity.
+  const SECTIONS = [
+    'Alpha apples orchards ripen sweetly. Baskets overflow quickly.',
+    'Bravo bicycles gears spinning fast. Wheels descending downhill.',
+    'Charlie clouds drifting overhead. Rainfall arrives softly tonight.',
+  ];
+
+  it('produces one gapless MP3 whose transcript tiles the joined section text', async () => {
+    const provider = fakeProvider();
+    const res = await synthesizeSectionsToMp3(SECTIONS, provider);
+    expect(res.mp3.type).toBe('audio/mpeg');
+    expect(res.batchCount).toBeGreaterThanOrEqual(SECTIONS.length);
+    expect(res.transcript.map((s) => s.raw).join('')).toBe(SECTIONS.join(''));
+    // Gapless, monotonic, starts at 0.
+    expect(res.transcript[0].start).toBe(0);
+    for (let i = 1; i < res.transcript.length; i++) {
+      expect(res.transcript[i].start).toBe(res.transcript[i - 1].end);
+    }
+  });
+
+  it('the transcript is exactly the per-section batches, laid end to end', async () => {
+    const res = await synthesizeSectionsToMp3(SECTIONS, fakeProvider());
+    const expected = splitSectionsForSpeech(SECTIONS, 'sentence', DEFAULT_BATCH_TOKENS).flatMap((s) => s.batches);
+    expect(res.batchCount).toBe(expected.length);
+    expect(res.transcript).toHaveLength(expected.length);
+  });
+
+  it('NO batch carries words from more than one section (the bulletproof property)', async () => {
+    const provider = fakeProvider();
+    await synthesizeSectionsToMp3(SECTIONS, provider);
+    const sectionWordSets = SECTIONS.map((s) => new Set(wordsOf(s)));
+    for (const spoken of provider.calls) {
+      const owners = new Set<number>();
+      for (const w of wordsOf(spoken)) sectionWordSets.forEach((set, i) => set.has(w) && owners.add(i));
+      expect(owners.size, `batch "${spoken}" spans ${owners.size} sections`).toBe(1);
+    }
+  });
+
+  it('each raw slice stays within a single section (no boundary bleed)', async () => {
+    const res = await synthesizeSectionsToMp3(SECTIONS, fakeProvider());
+    const ranges: [number, number][] = [];
+    let off = 0;
+    for (const s of SECTIONS) {
+      ranges.push([off, off + s.length]);
+      off += s.length;
+    }
+    let cur = 0;
+    for (const seg of res.transcript) {
+      const [ss, se] = [cur, cur + seg.raw.length];
+      cur = se;
+      const hit = ranges.filter(([a, b]) => {
+        for (let c = Math.max(ss, a); c < Math.min(se, b); c++) if (/[A-Za-z0-9]/.test(SECTIONS.join('')[c])) return true;
+        return false;
+      });
+      expect(hit.length).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('a fully silent section makes no batch, loses no characters, and never straddles', async () => {
+    const withSilent = ['Opening words here, spoken aloud.', '\n\n---\n\n', 'Closing words here, also spoken.'];
+    const provider = fakeProvider();
+    const res = await synthesizeSectionsToMp3(withSilent, provider);
+    // The rule sanitises to nothing → no batch was synthesised for it…
+    expect(provider.calls.every((c) => c.includes('---') === false)).toBe(true);
+    // …yet its characters survive: the transcript still tiles the joined text.
+    expect(res.transcript.map((s) => s.raw).join('')).toBe(withSilent.join(''));
+    // and the '---' rode along inside a neighbouring segment (it has no words).
+    expect(res.transcript.some((s) => s.raw.includes('---'))).toBe(true);
+  });
+
+  it('throws when nothing is speakable across all sections', async () => {
+    await expect(synthesizeSectionsToMp3(['---', '***', '   '], fakeProvider())).rejects.toThrow(/nothing to speak/i);
+  });
+
+  it('honours an abort signal before the first batch', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    await expect(synthesizeSectionsToMp3(SECTIONS, fakeProvider(), { signal: ac.signal })).rejects.toThrow(/abort/i);
+  });
+
+  it('matches synthesizeToMp3 on a single section (degenerate case)', async () => {
+    const one = 'A single section with two short sentences. Here is the second.';
+    const sectioned = await synthesizeSectionsToMp3([one], fakeProvider());
+    // One section, split on its own, equals splitting that lone string globally.
+    const flat = await synthesizeToMp3(one, fakeProvider());
+    expect(sectioned.batchCount).toBe(flat.batchCount);
+    expect(sectioned.transcript.map((s) => s.raw).join('')).toBe(one);
+  });
+});
+
+// ── Thermal governor threads through the audio loop ──────────────────────────
+import { GenerationGovernor } from './generationGovernor';
+
+describe('synthesizeToMp3 — thermal governor', () => {
+  function recordingGovernor(every: number) {
+    const calls: number[] = [];
+    const g = new GenerationGovernor({
+      cooldownEvery: every,
+      cooldownMs: 2000,
+      sleep: (ms) => {
+        calls.push(ms);
+        return Promise.resolve();
+      },
+    });
+    return { g, calls };
+  }
+
+  const manyBatches = Array.from({ length: 6 }, (_, i) => `Batch sentence number ${i} here.`).join(' ');
+
+  it('counts one unit per synthesised batch', async () => {
+    const { g } = recordingGovernor(0);
+    const res = await synthesizeToMp3(manyBatches, fakeProvider(), { mode: 'sentence', batchTokens: 8, governor: g });
+    expect(res.batchCount).toBeGreaterThan(1);
+    expect(g.snapshot().unitsDone).toBe(res.batchCount);
+  });
+
+  it('cools when the batch count crosses the interval', async () => {
+    const { g, calls } = recordingGovernor(2);
+    await synthesizeToMp3(manyBatches, fakeProvider(), { mode: 'sentence', batchTokens: 8, governor: g });
+    expect(calls.length).toBeGreaterThan(0);
+  });
+
+  it('runs unthrottled when no governor is given (the plain TTS tool)', async () => {
+    const provider = fakeProvider();
+    const res = await synthesizeToMp3(manyBatches, provider, { mode: 'sentence', batchTokens: 8 });
+    expect(res.batchCount).toBe(provider.calls.length); // every batch synthesised, no gate
+  });
+
+  it('a shared governor accumulates across two synth passes (writing-then-audio model)', async () => {
+    const { g } = recordingGovernor(50);
+    await synthesizeToMp3(manyBatches, fakeProvider(), { mode: 'sentence', batchTokens: 8, governor: g });
+    const first = g.snapshot().unitsDone;
+    await synthesizeToMp3(manyBatches, fakeProvider(), { mode: 'sentence', batchTokens: 8, governor: g });
+    expect(g.snapshot().unitsDone).toBeGreaterThan(first); // count carried over
   });
 });

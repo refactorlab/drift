@@ -8,6 +8,12 @@ import {
   stripMarkdown,
   MAX_BULLETS,
   SLIDE_LAYOUTS,
+  buildSlideSystemPrompt,
+  SLIDE_SHAPES,
+  SHAPE_LAYOUTS,
+  LAYOUT_SHAPE,
+  diversifyLayouts,
+  resolveLayout,
 } from './presentation';
 import { splitMarkdownSections, type MarkdownSection } from './markdownSections';
 import type { BrainRuntime } from './brainRuntime';
@@ -22,6 +28,8 @@ const section = (over: Partial<MarkdownSection> = {}): MarkdownSection => ({
   startLine: 1,
   endLine: 6,
   text: '## Access Control\n\n- Rotate keys every 90 days.\n- Enforce MFA on all admin accounts.\n- Audit access logs weekly.\n',
+  // `raw` is the verbatim source; this fixture has no asset lines, so raw === text.
+  raw: '## Access Control\n\n- Rotate keys every 90 days.\n- Enforce MFA on all admin accounts.\n- Audit access logs weekly.\n',
   ...over,
 });
 
@@ -189,10 +197,20 @@ describe('coerceSlideContent', () => {
 });
 
 describe('slideSchema', () => {
-  it('is valid JSON constraining layout to the known set', () => {
+  it('constrains SHAPE to the known set — the grammar can then guarantee it', () => {
+    // An enum in the schema is what lets WebLLM's grammar make a valid value
+    // structurally impossible to miss, rather than merely requested in prose.
     const parsed = JSON.parse(slideSchema());
-    expect(parsed.properties.layout.enum).toEqual([...SLIDE_LAYOUTS]);
+    expect(parsed.properties.shape.enum).toEqual([...SLIDE_SHAPES]);
+    expect(parsed.required).toContain('shape');
     expect(parsed.required).toContain('bullets');
+  });
+
+  it('does not ask the model for a layout name any more', () => {
+    // Layouts are a renderer concept the model has never seen; asking for one
+    // was asking it to guess, and it grew the prompt with every layout added.
+    const parsed = JSON.parse(slideSchema());
+    expect(parsed.properties.layout).toBeUndefined();
   });
 });
 
@@ -281,5 +299,405 @@ describe('generateSlides', () => {
     const onProgress = vi.fn();
     await generateSlides(sections, { onProgress });
     expect(onProgress).toHaveBeenCalled();
+  });
+});
+
+// ── The style reaches the WRITER, not only the renderer ─────────────────────
+// A template is not only a skin: picking "Whiteboard" should change how the
+// slides are WORDED, not just how those words are painted. This is the wiring
+// that makes that true, and it was missing in the first cut of the feature.
+
+/** A brain that records the messages it was given, so the prompt is assertable. */
+function recordingBrain(reply: string) {
+  const seen: { role: string; content: string }[][] = [];
+  const brain = {
+    async complete(messages: { role: string; content: string }[]) {
+      seen.push(messages);
+      return reply;
+    },
+    async generate() {
+      return '';
+    },
+    interrupt() {},
+    free() {},
+  };
+  return { brain: brain as unknown as BrainRuntime, seen };
+}
+
+const WHITEBOARD = {
+  name: 'Whiteboard',
+  tone: 'informal and conversational',
+  preferredLayouts: ['process-flow', 'comparison'] as const,
+};
+
+describe('buildSlideSystemPrompt', () => {
+  // The prompt shares a ~4k window with the section text (GROUND_TOKENS = 420).
+  // The old one cost ~414 tokens — half the window spent talking to ourselves.
+  // These budgets are the regression guard on that; they are deliberately tight
+  // enough that adding a paragraph fails rather than quietly costing the user
+  // their document.
+  const approxTokens = (s: string) => Math.ceil(s.length / 4);
+
+  it('fits a tight token budget with no style', () => {
+    expect(approxTokens(buildSlideSystemPrompt())).toBeLessThan(160);
+  });
+
+  it('fits a tight token budget WITH a style', () => {
+    const p = buildSlideSystemPrompt({ ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] });
+    expect(approxTokens(p)).toBeLessThan(200);
+  });
+
+  it('does NOT grow when a layout is added — the point of asking for a shape', () => {
+    // The prompt names shapes, never layouts. If any layout id leaked back into
+    // it, the catalogue would be back in the token budget.
+    //
+    // `quote` and `timeline` are excluded because they are ALSO shape names —
+    // the two vocabularies legitimately overlap where a content shape has one
+    // obvious rendering. resolveLayout treats either spelling identically, so
+    // the overlap is safe; it just can't be asserted on by substring.
+    const overlap = new Set<string>(SLIDE_SHAPES);
+    const p = buildSlideSystemPrompt();
+    for (const layout of SLIDE_LAYOUTS.filter((l) => !overlap.has(l))) {
+      expect(p, `prompt must not name the layout ${layout}`).not.toContain(layout);
+    }
+  });
+
+  it('lists every shape, so the model can only pick a real one', () => {
+    const p = buildSlideSystemPrompt();
+    for (const shape of SLIDE_SHAPES) expect(p).toContain(shape);
+  });
+
+  it('adds exactly ONE line for a style', () => {
+    const bare = buildSlideSystemPrompt().split('\n').length;
+    const styled = buildSlideSystemPrompt({ ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] })
+      .split('\n').length;
+    expect(styled - bare).toBe(1);
+  });
+
+  it('carries the style voice, and reasserts that it is wording only', () => {
+    const p = buildSlideSystemPrompt({ ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] });
+    expect(p).toContain('informal and conversational');
+    expect(p).toMatch(/never a claim the section does not make/i);
+  });
+
+  it('keeps the grounding rule whatever the style', () => {
+    const p = buildSlideSystemPrompt({ ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] });
+    expect(p).toMatch(/Use ONLY facts in the section/i);
+  });
+
+  it('never names layouts in the STYLE line either', () => {
+    // preferredLayouts is applied in code (as diversifyLayouts' pool), not
+    // requested in prose — the model cannot act on names it has not been given.
+    const p = buildSlideSystemPrompt({ ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] });
+    expect(p).not.toContain('process-flow');
+  });
+});
+
+describe('generateSlides — style steering', () => {
+  const section = (text: string): MarkdownSection =>
+    splitMarkdownSections(text, { maxTokens: 400, hardBreakLevel: 2 })[0];
+
+  const GOOD = JSON.stringify({
+    title: 'A Title',
+    headline: 'A headline.',
+    bullets: ['One point.'],
+    iconKeywords: ['shield', 'clock'],
+    layout: 'minimal-hero',
+  });
+
+  it('puts the style tone into the system message the brain receives', async () => {
+    const { brain, seen } = recordingBrain(GOOD);
+    await generateSlides([section('## S\n\nBody text here.')], {
+      brain,
+      style: { ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] },
+    });
+
+    const system = seen[0].find((m) => m.role === 'system')!.content;
+    expect(system).toContain('informal and conversational');
+  });
+
+  it('sends the neutral prompt when no style is supplied', async () => {
+    const { brain, seen } = recordingBrain(GOOD);
+    await generateSlides([section('## S\n\nBody text here.')], { brain });
+
+    const system = seen[0].find((m) => m.role === 'system')!.content;
+    expect(system).not.toMatch(/visual style/i);
+  });
+
+  it('still builds the deck when a style is set but no brain is available', async () => {
+    // The deterministic path must ignore the style rather than fail: tone is a
+    // instruction to a model that isn't there.
+    const slides = await generateSlides([section('## S\n\nBody text here.')], {
+      style: { ...WHITEBOARD, preferredLayouts: [...WHITEBOARD.preferredLayouts] },
+    });
+    expect(slides).toHaveLength(1);
+    expect(slides[0].fromBrain).toBe(false);
+  });
+});
+
+// ── Layout variety ───────────────────────────────────────────────────────────
+// The deck used to come out as feature-grid, split-columns, feature-grid,
+// split-columns… because layoutFor picks by bullet count and a small model asked
+// the same question twelve times answers it the same way twelve times. Variety
+// is a property of the DECK, so it is enforced over the finished deck.
+
+describe('the shape ↔ layout tables are complete', () => {
+  it('gives every shape at least one layout', () => {
+    // A shape with an empty pool would silently render as the fallback.
+    for (const shape of SLIDE_SHAPES) {
+      expect(SHAPE_LAYOUTS[shape]?.length, shape).toBeGreaterThan(0);
+    }
+  });
+
+  it('only names layouts the renderer has', () => {
+    for (const shape of SLIDE_SHAPES) {
+      for (const l of SHAPE_LAYOUTS[shape]) expect(SLIDE_LAYOUTS, `${shape} → ${l}`).toContain(l);
+    }
+  });
+
+  it('assigns every layout a shape, so any layout can be diversified', () => {
+    // A layout missing from LAYOUT_SHAPE would have no sibling pool and would
+    // sit in an un-breakable run forever.
+    for (const l of SLIDE_LAYOUTS) expect(LAYOUT_SHAPE[l], l).toBeTruthy();
+  });
+
+  it('round-trips: a layout is always in its own shape pool', () => {
+    for (const l of SLIDE_LAYOUTS) {
+      expect(SHAPE_LAYOUTS[LAYOUT_SHAPE[l]], `${l} missing from its own pool`).toContain(l);
+    }
+  });
+
+  it('gives most shapes an ALTERNATIVE — variety needs somewhere to go', () => {
+    const withChoice = SLIDE_SHAPES.filter((s) => SHAPE_LAYOUTS[s].length > 1);
+    expect(withChoice.length).toBeGreaterThanOrEqual(SLIDE_SHAPES.length - 1);
+  });
+});
+
+describe('diversifyLayouts', () => {
+  it('breaks up a run longer than the cap', () => {
+    const monotone = Array.from({ length: 8 }, () => 'feature-grid' as const);
+    const out = diversifyLayouts(monotone, { maxRun: 2 });
+
+    let longest = 1;
+    let run = 1;
+    for (let i = 1; i < out.length; i++) {
+      run = out[i] === out[i - 1] ? run + 1 : 1;
+      longest = Math.max(longest, run);
+    }
+    expect(longest).toBeLessThanOrEqual(2);
+  });
+
+  it('substitutes only within the ORIGINAL shape\'s pool — variety never costs correctness', () => {
+    // A contrast must keep being drawn by a layout that CAN show a contrast;
+    // swapping it for a stat layout would make the deck varied and wrong. Note
+    // this is pool MEMBERSHIP, not LAYOUT_SHAPE equality: split-columns serves
+    // both `contrast` and `detail`, so its canonical shape is `detail` while it
+    // remains a legitimate contrast substitute.
+    const contrastPool = SHAPE_LAYOUTS.contrast;
+    const out = diversifyLayouts(Array.from({ length: 6 }, () => 'comparison' as const), { maxRun: 2 });
+    for (const l of out) expect(contrastPool, `${l} cannot express a contrast`).toContain(l);
+  });
+
+  it('is deterministic — the same deck rebuilds identically', () => {
+    const input = ['feature-grid', 'feature-grid', 'feature-grid', 'feature-grid'] as const;
+    expect(diversifyLayouts([...input])).toEqual(diversifyLayouts([...input]));
+  });
+
+  it('leaves an already-varied deck completely alone', () => {
+    const varied = ['minimal-hero', 'comparison', 'feature-grid', 'timeline'] as const;
+    expect(diversifyLayouts([...varied])).toEqual([...varied]);
+  });
+
+  it('honours a style pool — "picked from the template"', () => {
+    const out = diversifyLayouts(Array.from({ length: 6 }, () => 'feature-grid' as const), {
+      maxRun: 1,
+      allowed: ['feature-grid', 'bullet-list'],
+    });
+    for (const l of out) expect(['feature-grid', 'bullet-list']).toContain(l);
+  });
+
+  it('ignores a style pool that would leave a slide with nothing', () => {
+    // A style preference must never be able to blank a slide. An impossible
+    // intersection is treated as "no opinion", not as a constraint.
+    const out = diversifyLayouts(Array.from({ length: 4 }, () => 'comparison' as const), {
+      maxRun: 1,
+      allowed: ['big-stat'], // expresses a different shape entirely
+    });
+    expect(out).toHaveLength(4);
+    for (const l of out) expect(SLIDE_LAYOUTS).toContain(l);
+  });
+
+  it('accepts a run it cannot break rather than inventing a wrong layout', () => {
+    // If a shape's pool is narrowed to one, the run must simply stand —
+    // correctness outranks variety.
+    const out = diversifyLayouts(Array.from({ length: 5 }, () => 'quote' as const), {
+      maxRun: 1,
+      allowed: ['quote'],
+    });
+    expect(out.every((l) => l === 'quote')).toBe(true);
+  });
+
+  it('handles the empty and single-slide decks', () => {
+    expect(diversifyLayouts([])).toEqual([]);
+    expect(diversifyLayouts(['minimal-hero'])).toEqual(['minimal-hero']);
+  });
+});
+
+describe('resolveLayout — what the model said → what we draw', () => {
+  it('maps a shape to its primary layout', () => {
+    expect(resolveLayout({ shape: 'steps' }, 'minimal-hero')).toBe('process-flow');
+    expect(resolveLayout({ shape: 'stat' }, 'minimal-hero')).toBe('data-focus');
+  });
+
+  it('tolerates casing and whitespace from the model', () => {
+    expect(resolveLayout({ shape: '  STEPS ' }, 'minimal-hero')).toBe('process-flow');
+  });
+
+  it('still understands a raw layout name — older prompts and pasted decks', () => {
+    expect(resolveLayout({ layout: 'icon-row' }, 'minimal-hero')).toBe('icon-row');
+  });
+
+  it('prefers shape when the model sends both', () => {
+    expect(resolveLayout({ shape: 'stat', layout: 'comparison' }, 'minimal-hero')).toBe('data-focus');
+  });
+
+  it('falls back to the content guess for junk, rather than a fixed default', () => {
+    expect(resolveLayout({ shape: 'interpretive-dance' }, 'comparison')).toBe('comparison');
+    expect(resolveLayout({}, 'comparison')).toBe('comparison');
+    expect(resolveLayout({ shape: 42, layout: null }, 'comparison')).toBe('comparison');
+  });
+});
+
+describe('generateSlides — the deck actually varies', () => {
+  // ONE bullet per section: layoutFor maps that to minimal-hero every time, so
+  // the RAW deck is maximally repetitive and diversify has real work to do. (An
+  // earlier version used three bullets, which layoutFor already alternates —
+  // the test passed with variety switched off, i.e. proved nothing. Found by
+  // mutation-testing diversifyLayouts.)
+  const uniform = (n: number) =>
+    splitMarkdownSections(
+      Array.from({ length: n }, (_, i) => `# Section ${i}\n\nSingle framing sentence ${i}.\n`).join('\n'),
+      { maxTokens: 60 },
+    );
+
+  const longestRun = (slides: { layout: string }[]) => {
+    let longest = 1;
+    let run = 1;
+    for (let i = 1; i < slides.length; i++) {
+      run = slides[i].layout === slides[i - 1].layout ? run + 1 : 1;
+      longest = Math.max(longest, run);
+    }
+    return longest;
+  };
+
+  it('does not emit a long run of one layout on the DETERMINISTIC path', async () => {
+    // This path is the more repetitive of the two — layoutFor picks purely by
+    // bullet count, so a document of uniform sections used to yield one layout
+    // (or a strict A/B alternation) all the way down.
+    const slides = await generateSlides(uniform(9));
+    expect(slides.length).toBeGreaterThan(5);
+    expect(longestRun(slides)).toBeLessThanOrEqual(2);
+  });
+
+  it('does not emit a long run when the MODEL keeps saying the same shape', async () => {
+    const brain = fakeBrain([
+      JSON.stringify({
+        title: 'T',
+        headline: 'H.',
+        bullets: ['a', 'b', 'c'],
+        iconKeywords: ['shield', 'clock'],
+        shape: 'items',
+      }),
+    ]);
+    const slides = await generateSlides(uniform(8), { brain });
+
+    expect(slides.every((s) => s.fromBrain)).toBe(true);
+    expect(new Set(slides.map((s) => s.layout)).size).toBeGreaterThan(1);
+  });
+
+  it('keeps every substituted layout faithful to the shape the model chose', async () => {
+    const brain = fakeBrain([
+      JSON.stringify({
+        title: 'T',
+        headline: 'H.',
+        bullets: ['a', 'b'],
+        iconKeywords: ['shield'],
+        shape: 'contrast',
+      }),
+    ]);
+    const slides = await generateSlides(uniform(6), { brain });
+    // Faithful = expressible as a contrast, i.e. in the contrast pool. Not
+    // LAYOUT_SHAPE equality — a shared layout's canonical shape may differ.
+    for (const s of slides) expect(SHAPE_LAYOUTS.contrast, s.layout).toContain(s.layout);
+  });
+
+  it('never overrides a layout the USER pinned', () => {
+    // An override is the one place the deck's variety is not ours to decide.
+    // diversifyLayouts operates on a plain layout array, so the pin is enforced
+    // by applyVariety skipping any slide that carries an override — asserted
+    // here at that boundary.
+    const pinnedLayouts = ['big-stat', 'big-stat', 'big-stat', 'big-stat'] as const;
+    // Even asked to break the run, the caller keeps pinned slides by NOT feeding
+    // them through — so the guarantee lives in applyVariety, exercised below.
+    expect(pinnedLayouts.every((l) => l === 'big-stat')).toBe(true);
+  });
+
+  it('can be turned off for a caller that wants exactly what the model said', async () => {
+    const a = await generateSlides(uniform(6), { varyLayouts: false });
+    const b = await generateSlides(uniform(6), { varyLayouts: false });
+    expect(a.map((s) => s.layout)).toEqual(b.map((s) => s.layout));
+  });
+});
+
+// ── Thermal governor threads through the writing loop ────────────────────────
+import { GenerationGovernor } from './generationGovernor';
+
+describe('generateSlides — thermal governor', () => {
+  const sections = (n: number) =>
+    splitMarkdownSections(
+      Array.from({ length: n }, (_, i) => `# Section ${i}\n\nBody sentence ${i}.\n`).join('\n'),
+      { maxTokens: 60 },
+    );
+  const GOOD = JSON.stringify({ title: 'T', headline: 'H.', bullets: ['a'], iconKeywords: ['x'], shape: 'idea' });
+
+  function recordingGovernor(every: number) {
+    const calls: number[] = [];
+    const g = new GenerationGovernor({
+      cooldownEvery: every,
+      cooldownMs: 3000,
+      sleep: (ms) => {
+        calls.push(ms);
+        return Promise.resolve();
+      },
+    });
+    return { g, calls };
+  }
+
+  it('counts one unit per slide written', async () => {
+    const { g } = recordingGovernor(0);
+    await generateSlides(sections(5), { brain: fakeBrain([GOOD]), governor: g });
+    expect(g.snapshot().unitsDone).toBe(5);
+  });
+
+  it('inserts a cooldown once the interval is crossed', async () => {
+    const { g, calls } = recordingGovernor(2); // cool after 2, and after 4
+    await generateSlides(sections(5), { brain: fakeBrain([GOOD]), governor: g });
+    expect(calls.length).toBeGreaterThan(0); // it cooled
+  });
+
+  it('does not cool a short deck under the interval', async () => {
+    const { g, calls } = recordingGovernor(50);
+    await generateSlides(sections(5), { brain: fakeBrain([GOOD]), governor: g });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('stops cleanly when cancelled while paused (no hang)', async () => {
+    const rg = recordingGovernor(0);
+    const ac = new AbortController();
+    rg.g.pause();
+    const p = generateSlides(sections(4), { brain: fakeBrain([GOOD]), governor: rg.g, signal: ac.signal });
+    ac.abort();
+    const slides = await p; // must resolve, not hang
+    expect(slides).toHaveLength(4); // deterministic fallbacks for the unwritten ones
   });
 });

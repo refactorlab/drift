@@ -48,6 +48,13 @@ function mount(over: Partial<React.ComponentProps<typeof DesignStudio>> = {}) {
 
 // The footer relabels itself to signal pending work: Apply → "Apply changes",
 // Cancel → "Discard". Match either so these read as intent, not as copy.
+/** The modal opens on Style now; layout choices live one tab over. Naming this
+ *  keeps the tests reading as intent ("go to layouts") rather than as a stray
+ *  click, and means a future tab reshuffle is a one-line fix here. */
+function goToLayouts() {
+  fireEvent.click(screen.getByRole('tab', { name: /Layout/i }));
+}
+
 const applyBtn = () => screen.getByRole('button', { name: /^Apply( changes)?$/ });
 const apply = () => fireEvent.click(applyBtn());
 const dismiss = () => fireEvent.click(screen.getByRole('button', { name: /^(Cancel|Discard|Close)$/ }));
@@ -68,6 +75,7 @@ describe('DesignStudio', () => {
 
   it('writes a template choice to the DECK theme at deck scope', () => {
     const { onApply } = mount();
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     apply();
 
@@ -79,6 +87,7 @@ describe('DesignStudio', () => {
   it('writes a template choice to the SLIDE overrides at slide scope', () => {
     const { onApply } = mount();
     fireEvent.click(screen.getByRole('tab', { name: /Slide 3 only/i }));
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Process flow/i }));
     apply();
 
@@ -149,6 +158,7 @@ describe('DesignStudio', () => {
 
   it('discards the draft on Cancel', () => {
     const { onApply, onClose } = mount();
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     dismiss();
 
@@ -226,6 +236,7 @@ describe('DesignStudio — pending-change signalling', () => {
 
   it('flags unsaved changes and enables Apply the moment something changes', () => {
     mount();
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     expect(screen.getByText(/Unsaved changes/i)).toBeTruthy();
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
@@ -236,14 +247,17 @@ describe('DesignStudio — pending-change signalling', () => {
     // layoutMode starts at 'auto'; choosing Auto again must stay clean. The old
     // identity check treated every click as a change.
     mount();
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Auto · per section/i }));
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('goes back to clean when a change is reverted', () => {
     mount();
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
+    goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Auto · per section/i }));
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
   });
@@ -252,5 +266,147 @@ describe('DesignStudio — pending-change signalling', () => {
     const noOverrides = { ...slide, overrides: undefined } as unknown as TimedSlide;
     mount({ slide: noOverrides });
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+// `role="dialog" aria-modal="true"` is a PROMISE that the rest of the page is
+// out of play. It was only half kept: Escape closed the modal, but Tab walked
+// straight out of it into the studio behind the dimmed backdrop — visible,
+// focusable, and unreachable by mouse.
+describe('DesignStudio — focus is contained and handed back', () => {
+  afterEach(() => cleanup());
+
+  it('takes focus on open so the keyboard starts inside the dialog', () => {
+    mount();
+    const dialog = screen.getByRole('dialog');
+    expect(document.activeElement).toBe(dialog);
+    // The dialog itself must not become a lasting tab stop.
+    expect(dialog.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('wraps Tab from the last control back to the first', () => {
+    mount();
+    const dialog = screen.getByRole('dialog');
+    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+
+    last.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+  });
+
+  it('wraps Shift+Tab from the first control round to the last', () => {
+    mount();
+    const dialog = screen.getByRole('dialog');
+    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+
+    first.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+  });
+
+  it('returns focus to whatever opened it, not to <body>', () => {
+    // Stand in for the studio's "Design" button.
+    const opener = document.createElement('button');
+    opener.textContent = 'Design';
+    document.body.appendChild(opener);
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    const { unmount } = render(
+      <DesignStudio
+        slide={slide}
+        theme={DEFAULT_THEME}
+        icons={new Map()}
+        logo={null}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(document.activeElement).not.toBe(opener);
+
+    unmount();
+    // Without this, focus resets to <body> and the next Tab restarts from the
+    // top of the panel — the user loses their place every time they close it.
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+});
+
+// ── Background image (Branding tab) ──────────────────────────────────────────
+// The upload's dimension validation is unit-tested in slideBackground.test.ts;
+// here we cover the UI wiring around it, none of which needs a real image decode.
+describe('DesignStudio — background image', () => {
+  afterEach(() => cleanup());
+
+  const goToBranding = () => fireEvent.click(screen.getByRole('tab', { name: /Branding/i }));
+
+  it('offers a background drop zone on the Branding tab', () => {
+    mount();
+    goToBranding();
+    expect(screen.getByRole('button', { name: /background image/i })).toBeTruthy();
+  });
+
+  it('shows the dimming slider and Remove only once an image is set', () => {
+    mount();
+    goToBranding();
+    // Nothing set → no controls yet.
+    expect(screen.queryByRole('button', { name: /Remove background image/i })).toBeNull();
+
+    cleanup();
+    mount({ theme: { ...DEFAULT_THEME, backgroundImage: 'data:image/png;base64,AAAA' } });
+    goToBranding();
+    expect(screen.getByRole('button', { name: /Remove background image/i })).toBeTruthy();
+    expect(screen.getByText(/Image dimming/i)).toBeTruthy();
+    // A pre-set image reports its status rather than sitting silent.
+    expect(screen.getByRole('status')).toBeTruthy();
+  });
+
+  it('clears the image on Remove, taking the controls with it', () => {
+    mount({ theme: { ...DEFAULT_THEME, backgroundImage: 'data:image/png;base64,AAAA' } });
+    goToBranding();
+    fireEvent.click(screen.getByRole('button', { name: /Remove background image/i }));
+    expect(screen.queryByRole('button', { name: /Remove background image/i })).toBeNull();
+  });
+
+  it('applying a removed background hands back a theme with no image', () => {
+    const { onApply } = mount({ theme: { ...DEFAULT_THEME, backgroundImage: 'data:image/png;base64,AAAA' } });
+    goToBranding();
+    fireEvent.click(screen.getByRole('button', { name: /Remove background image/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Apply( changes)?$/ }));
+    expect(onApply.mock.calls[0][0].backgroundImage).toBeNull();
+  });
+});
+
+// ── Colour effect (Colours tab) ──────────────────────────────────────────────
+describe('DesignStudio — colour effect', () => {
+  afterEach(() => cleanup());
+  const goToColours = () => fireEvent.click(screen.getByRole('tab', { name: /Colours/i }));
+
+  it('offers the effect chips including directional and animated ones', () => {
+    mount();
+    goToColours();
+    expect(screen.getByRole('button', { name: /^None/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Diagonal/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Spotlight/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Drift/ })).toBeTruthy();
+  });
+
+  it('applies the chosen effect to the deck theme', () => {
+    const { onApply } = mount();
+    goToColours();
+    fireEvent.click(screen.getByRole('button', { name: /Drift/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Apply( changes)?$/ }));
+    expect(onApply.mock.calls[0][0].colorEffectId).toBe('drift');
+  });
+
+  it('shows the effect only at deck scope — a per-slide wash reads as a glitch', () => {
+    mount();
+    fireEvent.click(screen.getByRole('tab', { name: /Slide 1 only|This slide|Slide \d+ only/i }));
+    goToColours();
+    expect(screen.queryByRole('button', { name: /Drift/ })).toBeNull();
   });
 });

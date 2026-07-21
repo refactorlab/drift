@@ -1,16 +1,19 @@
 // Markdown → token-budgeted sections, LOSSLESSLY. Turns a large markdown document
 // (a policy handbook, a README, an article) into an ARRAY OF SECTIONS — each a
 // contiguous, VERBATIM slice of the source of at most `maxTokens` real BPE tokens,
-// carrying its heading breadcrumb. This is the classic "RAG chunker" with one hard
-// guarantee on top:
+// carrying its heading breadcrumb. This is the classic "RAG chunker" with two hard
+// round-trip guarantees, one per view of the slice:
 //
-//   sections.map(s => s.text).join('') === rawMarkdown      // byte-for-byte exact
+//   sections.map(s => s.text).join('') === md WITHOUT its asset lines   // spoken/prompt
+//   sections.map(s => s.raw ).join('') === md                          // byte-for-byte
 //
-// i.e. the sections are a PARTITION of the input: concatenate them back and you
-// get the original file, character for character — every `**`, every `---`, every
-// blank line, and even an embedded base64 image. Nothing is stripped, cleaned, or
-// normalised in `text`. All the "nice" values (clean titles, breadcrumbs, levels)
-// are DERIVED metadata computed alongside the verbatim slice, never baked into it.
+// i.e. the sections are a PARTITION of the input. `raw` reproduces the original
+// file character for character — every `**`, every `---`, every blank line, and
+// even the embedded base64 image line. `text` is the same slice with the
+// reference-definition (base64 asset) lines removed — what you actually want to
+// prompt an LLM with or narrate, since nobody wants a data: URI read aloud. Nothing
+// is cleaned or normalised in EITHER; all the "nice" values (clean titles,
+// breadcrumbs, levels) are DERIVED metadata computed alongside the verbatim slice.
 //
 // WHY VERBATIM: a lossless partition is what lets you map a chunk back to an exact
 // source span, re-assemble the document, diff/patch by chunk, or trust that the
@@ -66,8 +69,22 @@ export interface MarkdownSection {
   startLine: number;
   /** 1-based source line where this chunk ends. */
   endLine: number;
-  /** The section's markdown — a VERBATIM, contiguous slice of the source. */
+  /** The section's markdown — a VERBATIM, contiguous slice of the source, with any
+   *  reference-definition (base64 asset) lines DROPPED. This is the string used for
+   *  BOTH the LLM prompt and narration; `sections.map(s => s.text).join('')` equals
+   *  the source minus those asset lines. */
   text: string;
+  /** The section's FULL verbatim source, including any dropped asset (base64) lines
+   *  and inter-section gaps that fall inside its span. Unlike `text`, the `raw`
+   *  slices TILE THE WHOLE DOCUMENT with no gaps, so they round-trip byte-for-byte:
+   *
+   *      sections.map(s => s.raw).join('') === md      // exact, assets and all
+   *
+   *  Use `raw` when you need the true original back (re-export, diff, archive); use
+   *  `text` for anything spoken or prompted, so a base64 blob is never narrated. For
+   *  a section that carries no assets the two are identical. (The round-trip holds
+   *  whenever ≥1 section is produced; an all-asset document yields [] as before.) */
+  raw: string;
 }
 
 export interface SectionerOptions {
@@ -143,6 +160,23 @@ function isAssetRefLine(content: string): boolean {
 const MAX_HEADING_WORDS = 12;
 const MAX_HEADING_CHARS = 90;
 
+/**
+ * Level given to a whole-line bold heading that is NEITHER numbered NOR prefixed
+ * with `#` — e.g. `**Craft Cannabis**`, `**Response**`, `**Never**`.
+ *
+ * Deeper than a numbered subsection (`**N.M**` → 2) ON PURPOSE. Documents like
+ * the Flamingo booklet use bold for TWO things: real numbered subsections AND
+ * inline labels ("Craft Cannabis", "New Users", "Response"). There are hundreds
+ * of the latter. If an unnumbered bold label is a level-2 heading, then at the
+ * default `hardBreakLevel: 2` EVERY label forces a new section — the booklet
+ * exploded to 552 sections (356 of them under 40 tokens) instead of ~70. Making
+ * these weak headings means they no longer force a break; they pack into their
+ * numbered parent up to the token budget, and the token budget still splits a
+ * genuinely long run. A doc whose ONLY headings are unnumbered bold still
+ * segments — by token budget rather than one-slide-per-label.
+ */
+const WEAK_HEADING_LEVEL = 3;
+
 /** Levels from a leading dotted number: `1`→1, `1.1`→2, `10.2.1`→3 (SECTION→1). */
 function numberedLevel(text: string): number | null {
   if (/^SECTION\s+[\dIVXLC]+/i.test(text)) return 1;
@@ -172,7 +206,11 @@ function matchHeading(line: string): HeadingMatch | null {
   const whole = /^\*\*(.+?)\*\*\s*[:：]?\s*$/.exec(rest);
   if (whole) {
     const heading = whole[1].trim();
-    const level = numberedLevel(heading) ?? (hashLevel || 2);
+    // A NUMBER (`1.1`, `SECTION 2`) is a strong section signal → its dotted depth.
+    // An explicit `#` prefix is the author's own depth. Everything else is an
+    // unnumbered bold LABEL — a weak heading that must not force a subsection
+    // break (see WEAK_HEADING_LEVEL). This one line was the 552-slide bug.
+    const level = numberedLevel(heading) ?? (hashLevel || WEAK_HEADING_LEVEL);
     if (!isHeadingAllowed(heading)) return null;
     return { level, heading, rest: '' };
   }
@@ -412,8 +450,12 @@ export function splitMarkdownSections(md: string, opts: SectionerOptions = {}): 
 
   const starts = lineStartOffsets(md);
   const sections: MarkdownSection[] = [];
+  // Char offset where each section's `text` begins, captured in push order. Used
+  // after assembly to derive the gap-free `raw` spans (see the fill-in below).
+  const textStarts: number[] = [];
   const push = (start: number, end: number, title: string, headings: string[], headingPath: string[]) => {
     const text = md.slice(start, end);
+    textStarts.push(start);
     sections.push({
       index: sections.length,
       title,
@@ -424,6 +466,7 @@ export function splitMarkdownSections(md: string, opts: SectionerOptions = {}): 
       startLine: lineAtOffset(starts, start),
       endLine: lineAtOffset(starts, Math.max(start, end - 1)),
       text,
+      raw: '', // filled once every section's start is known (see below)
     });
   };
   const emitRun = (run: Placed[]) => {
@@ -485,6 +528,19 @@ export function splitMarkdownSections(md: string, opts: SectionerOptions = {}): 
     cur.push(u);
   }
   emitRun(cur);
+
+  // Fill in `raw` so the sections TILE THE WHOLE DOCUMENT and round-trip exactly.
+  // `text` drops asset lines and leaves a gap wherever one was; `raw` closes those
+  // gaps by running each section from its own start to the NEXT section's start
+  // (absorbing any dropped asset line between them). The first raw is pinned to 0
+  // and the last to md.length, so the leading/trailing edges are covered too —
+  // hence `sections.map(s => s.raw).join('') === md`, assets and all. textStarts is
+  // non-decreasing (sections are emitted in document order), so no slice is negative.
+  for (let i = 0; i < sections.length; i++) {
+    const rawStart = i === 0 ? 0 : textStarts[i];
+    const rawEnd = i === sections.length - 1 ? md.length : textStarts[i + 1];
+    sections[i].raw = md.slice(rawStart, rawEnd);
+  }
   return sections;
 }
 

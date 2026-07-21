@@ -8,6 +8,22 @@
 //
 // Flow: paste/upload → tune granularity → Build → edit in the studio → export
 // (MP4/WebM with narration, the MP3, the timed transcript, or the deck JSON).
+//
+// ── Layout ──────────────────────────────────────────────────────────────────
+// The panel is ONE JOB AT A TIME, because it is a ~400px-wide side panel with a
+// single axis of scroll. Two rules keep it that way:
+//
+//   1. Compose and Studio are different screens, not two halves of one page.
+//      Once a deck exists the build form collapses to a one-line summary; it can
+//      be reopened AND re-closed, so reopening it to change the voice is not a
+//      one-way door back into a wall of inputs.
+//   2. Inside the Studio, the panels that used to stack — edit the slide, export
+//      the deck — are TABS. Stacked, they put ~23 controls in one scroll and
+//      pushed the export row (the thing the user came for) below the fold. Tabs
+//      make them peers: whichever you want is one click, never a scroll.
+//
+// Everything visual still lives behind the Design button, at whichever scope the
+// user picks. Text here, look there — see SlideEditor's header for why.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getSharedTtsProvider } from '../../core/ttsEngine';
@@ -26,8 +42,10 @@ import { DEFAULT_BATCH_CHARS, DEFAULT_BATCH_TOKENS, type SplitMode } from '../..
 import { exportDeckVideo, type VideoProgress } from '../../core/slideVideo';
 import { exportDeckVideoFast, canExportFast } from '../../core/slideVideoFast';
 import { STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide } from '../../core/slideRender';
-import { DEFAULT_THEME, type DeckTheme } from '../../core/slideTheme';
+import { DEFAULT_THEME, applyVisualStyle, type DeckTheme } from '../../core/slideTheme';
 import { formatTimecode } from '../../core/slideTiming';
+import { buildSlideCues } from '../../core/slideChoreography';
+import { buildTimedTranscript, toChapterVtt } from '../../core/timedTranscript';
 import { splitMarkdownSections } from '../../core/markdownSections';
 import { getSettings, patchSettings } from '../../state/settings';
 import { saveTextFile } from '../../core/saveFile';
@@ -35,8 +53,39 @@ import { DeckStage } from './DeckStage';
 import { SlideEditor } from './SlideEditor';
 import { DesignStudio } from './DesignStudio';
 import { useRenderAssets } from './useRenderAssets';
+import { Segmented, Tabs, tabPanelId, ProgressBar, Toggle } from '../../ui/controls';
+import { GenerationGovernor, type GovernorSnapshot } from '../../core/generationGovernor';
+import { StylePicker } from './StylePicker';
+import {
+  AUTO_STYLE_ID,
+  DEFAULT_STYLE_ID,
+  autoSelectStyle,
+  pickStyleForContent,
+  chooseDesignWithBrain,
+  getVisualStyle,
+} from '../../core/slideStyles';
 
 type Status = 'idle' | 'model' | 'building' | 'ready' | 'error';
+
+/** Which studio panel is showing. Export leads: it is the terminal action, and
+ *  defaulting to it means the deck's whole point is never behind a click. */
+type StudioTab = 'export' | 'slide';
+
+const SOURCE_OPTIONS = [
+  { id: 'paste', label: 'Paste markdown' },
+  { id: 'file', label: 'Upload file' },
+] as const;
+
+const SPLIT_OPTIONS = [
+  { id: 'char', label: 'Fast · chars', hint: 'Character budget — quickest to synthesise' },
+  { id: 'token', label: 'Precise · tokens', hint: 'BPE-token budget (tiktoken) — tighter fit to the model window' },
+  { id: 'sentence', label: 'Smart · sentences', hint: 'Sentence boundaries — slides change on a natural pause' },
+] as const;
+
+const STUDIO_TABS = [
+  { id: 'export', label: '⬇ Export' },
+  { id: 'slide', label: '✎ Slide' },
+] as const;
 
 /** Section token budget → how many slides you get. The labels are what the user
  *  actually cares about; the numbers are the sectioner's `maxTokens`. */
@@ -61,6 +110,11 @@ const EXACT_SPLIT_LIMIT = 20_000;
 /** Past this much narration, a real-time video export stops being something you
  *  wait around for — worth saying so BEFORE the click, not after. */
 const LONG_EXPORT_SECONDS = 10 * 60;
+
+/** Overheating guard defaults: cool for 45s after every 50 heavy units. Both are
+ *  user-editable; 0 units disables the automatic cooldown (manual pause stays). */
+const DEFAULT_COOLDOWN_EVERY = 50;
+const DEFAULT_COOLDOWN_SECONDS = 45;
 
 function fmtClock(sec: number): string {
   const m = Math.round(sec / 60);
@@ -89,10 +143,9 @@ export function PresentationTool() {
   const [brainReady, setBrainReady] = useState(false);
   const [voice, setVoice] = useState(DEFAULT_VOICE);
   const [speed, setSpeed] = useState(1);
-  // Smart/sentence by default — DELIBERATELY different from the Text-to-Speech
-  // tool's 'char' default. Here the batch boundaries are not just an encoding
-  // detail: every batch is a transcript segment, and segment starts are what the
-  // slide timeline is cut on. Sentence boundaries (abbreviation- and
+  // Smart/sentence, as everywhere else. It matters MORE here than in the plain
+  // TTS tool: every batch is a transcript segment, and segment starts are what
+  // the slide timeline is cut on. Sentence boundaries (abbreviation- and
   // decimal-aware) therefore mean slides change on a natural pause instead of
   // mid-clause.
   const [splitMode, setSplitMode] = useState<SplitMode>('sentence');
@@ -106,10 +159,29 @@ export function PresentationTool() {
 
   // ── Studio state ─────────────────────────────────────────────────────
   const [slides, setSlides] = useState<TimedSlide[]>([]);
-  const [theme, setTheme] = useState<DeckTheme>(DEFAULT_THEME);
+  const [theme, setTheme] = useState<DeckTheme>({ ...DEFAULT_THEME, styleId: AUTO_STYLE_ID });
   const [activeIndex, setActiveIndex] = useState(0);
   const [designOpen, setDesignOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(true);
+  const [studioTab, setStudioTab] = useState<StudioTab>('export');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  // ── Overheating guard ────────────────────────────────────────────────
+  // Pause + a periodic cooldown so a long build doesn't cook the laptop. The
+  // interval/duration are the user's to change and persist across sessions.
+  const [cooldownEvery, setCooldownEvery] = useState(DEFAULT_COOLDOWN_EVERY);
+  const [cooldownSeconds, setCooldownSeconds] = useState(DEFAULT_COOLDOWN_SECONDS);
+  const [governorSnap, setGovernorSnap] = useState<GovernorSnapshot | null>(null);
+  // One governor for the panel's lifetime; reset per build. The onChange feeds a
+  // snapshot into state so the cooldown countdown and pause status render live.
+  const governorRef = useRef<GenerationGovernor | null>(null);
+  if (!governorRef.current) {
+    governorRef.current = new GenerationGovernor({
+      cooldownEvery: DEFAULT_COOLDOWN_EVERY,
+      cooldownMs: DEFAULT_COOLDOWN_SECONDS * 1000,
+      onChange: setGovernorSnap,
+    });
+  }
 
   // ── Export state ─────────────────────────────────────────────────────
   const [videoProg, setVideoProg] = useState<VideoProgress | null>(null);
@@ -129,7 +201,13 @@ export function PresentationTool() {
     return exportCanvasRef.current;
   };
 
-  const abortRef = useRef<AbortController | null>(null);
+  // One controller per JOB, not one for the panel. Build and export can't
+  // overlap in today's UI, but sharing a ref means whichever finishes second
+  // nulls a controller the other may still need — a bug that only appears when
+  // someone adds a third async action. Separate refs cost nothing and make
+  // "cancel THIS" unambiguous.
+  const buildAbortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string>('');
 
@@ -138,7 +216,11 @@ export function PresentationTool() {
   const exporting = videoProg !== null;
 
   useEffect(() => {
-    void getSettings().then((s) => setVoice(s.ttsVoice ?? DEFAULT_VOICE));
+    void getSettings().then((s) => {
+      setVoice(s.ttsVoice ?? DEFAULT_VOICE);
+      if (typeof s.deckCooldownEvery === 'number') setCooldownEvery(Math.max(0, s.deckCooldownEvery));
+      if (typeof s.deckCooldownSeconds === 'number') setCooldownSeconds(Math.max(0, s.deckCooldownSeconds));
+    });
     void isBrainAvailable().then((ok) => {
       setBrainReady(ok);
       // Don't silently promise AI slides we can't deliver — default to the
@@ -147,8 +229,13 @@ export function PresentationTool() {
     });
   }, []);
 
+  // Unmounting the panel (switching tools, closing the side panel) must stop the
+  // work, not orphan it: a build or export left running keeps a worker and the
+  // GPU busy for a result that now has nowhere to go.
   useEffect(
     () => () => {
+      buildAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     },
     [],
@@ -174,10 +261,17 @@ export function PresentationTool() {
     if (await isTtsAvailable()) return;
     setStatus('model');
     setModelPct(0);
-    await downloadTts((p) => {
-      if (signal.aborted) return;
-      setModelPct(p.fraction != null ? Math.round(p.fraction * 100) : null);
-    });
+    // The signal goes to downloadTts itself, not just to this callback: guarding
+    // only the setState would leave Cancel looking like it worked while ~92 MB
+    // kept arriving in the background.
+    await downloadTts(
+      (p) => {
+        if (signal.aborted) return;
+        setModelPct(p.fraction != null ? Math.round(p.fraction * 100) : null);
+      },
+      undefined,
+      signal,
+    );
   }
 
   async function generate() {
@@ -189,7 +283,7 @@ export function PresentationTool() {
     setProg(null);
     setModelPct(null);
     const ac = new AbortController();
-    abortRef.current = ac;
+    buildAbortRef.current = ac;
     setStatus('building');
 
     try {
@@ -201,16 +295,49 @@ export function PresentationTool() {
       const brain = useBrain && brainReady ? await getSharedBrain() : null;
       const g = GRANULARITY.find((x) => x.id === granularity)!;
 
+      // Fresh governor per build, seeded from the current (persisted) settings,
+      // so pause/resume and the cooldown reflect exactly what the user set. The
+      // ref lets the Pause button reach THIS build's governor.
+      const governor = new GenerationGovernor({
+        cooldownEvery,
+        cooldownMs: cooldownSeconds * 1000,
+        onChange: setGovernorSnap,
+      });
+      governorRef.current = governor;
+
+      // Auto-select resolves HERE, against the finished document rather than
+      // against whatever had been typed when the picker was last looked at.
+      // AUTO-SELECT: ONE AI call decides the whole design — style AND colour
+      // effect — both from the curated catalogues. With a brain it chooses;
+      // without one it falls back to the keyword table / seeded hash for the
+      // style and no effect, so an offline build still gets a stable design.
+      // The concrete style + effect are applied so the render is deterministic;
+      // styleId stays AUTO so a later rebuild re-picks for changed text.
+      let deckStyle = getVisualStyle(theme.styleId ?? DEFAULT_STYLE_ID);
+      if (theme.styleId === AUTO_STYLE_ID) {
+        setProg({ phase: 'sections', message: 'Choosing the design…', fraction: 0 });
+        const design = await chooseDesignWithBrain(text, brain, ac.signal);
+        deckStyle = design.style;
+        setTheme((t) => ({
+          ...applyVisualStyle(t, design.style),
+          colorEffectId: design.colorEffect.id,
+          styleId: AUTO_STYLE_ID,
+        }));
+      }
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
       const result = await buildPresentation({
         markdown: text,
         ttsProvider: getSharedTtsProvider(),
         brain,
+        style: deckStyle,
         sectionTokens: g.tokens,
         hardBreakLevel: g.hardBreakLevel,
         voice,
         speed,
         ttsMode: splitMode,
         signal: ac.signal,
+        governor,
         onProgress: setProg,
       });
 
@@ -224,6 +351,7 @@ export function PresentationTool() {
       setActiveIndex(0);
       setStatus('ready');
       setSetupOpen(false); // hand the panel over to the studio
+      setStudioTab('export');
       void patchSettings({ ttsVoice: voice });
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
@@ -234,12 +362,39 @@ export function PresentationTool() {
         setStatus('error');
       }
     } finally {
-      abortRef.current = null;
+      buildAbortRef.current = null;
+      setGovernorSnap(null); // clear the cooldown/pause status once the build ends
     }
   }
 
-  function cancel() {
-    abortRef.current?.abort();
+  function cancelBuild() {
+    buildAbortRef.current?.abort();
+  }
+
+  /** Pause/resume the running build (writing + audio). The abort still cancels;
+   *  this only holds the work so the machine can cool without losing progress. */
+  function togglePause() {
+    const gov = governorRef.current;
+    if (!gov) return;
+    if (gov.isPaused()) gov.resume();
+    else gov.pause();
+  }
+
+  /** Persist the overheating-guard settings as the user edits them. Clamped so a
+   *  blank or negative field can never mean "cool forever" or a negative wait. */
+  function updateCooldownEvery(n: number) {
+    const v = Math.max(0, Math.floor(Number.isFinite(n) ? n : 0));
+    setCooldownEvery(v);
+    void patchSettings({ deckCooldownEvery: v });
+  }
+  function updateCooldownSeconds(n: number) {
+    const v = Math.max(0, Math.floor(Number.isFinite(n) ? n : 0));
+    setCooldownSeconds(v);
+    void patchSettings({ deckCooldownSeconds: v });
+  }
+
+  function cancelExport() {
+    exportAbortRef.current?.abort();
   }
 
   function baseName(): string {
@@ -247,13 +402,24 @@ export function PresentationTool() {
   }
 
   function patchSlide(patch: Partial<TimedSlide>) {
-    setSlides((prev) => prev.map((s, i) => (i === activeIndex ? { ...s, ...patch } : s)));
+    setSlides((prev) =>
+      prev.map((s, i) => {
+        if (i !== activeIndex) return s;
+        const next = { ...s, ...patch };
+        // Re-choreograph on EDIT rather than patching the existing cues. Editing
+        // a bullet changes the text the anchor matched on, and adding or removing
+        // one shifts every cue key after it — a patched map would leave the new
+        // text riding the old text's cue, which is exactly the desync this
+        // feature exists to remove. The recompute is a few string scans.
+        return build ? { ...next, cues: buildSlideCues(next, build.transcript) } : next;
+      }),
+    );
   }
 
   async function exportVideo() {
     if (!build) return;
     const ac = new AbortController();
-    abortRef.current = ac;
+    exportAbortRef.current = ac;
     setError(null);
     setVideoProg({ fraction: 0, message: 'Starting…', seconds: 0 });
     try {
@@ -293,11 +459,11 @@ export function PresentationTool() {
       }
     } finally {
       setVideoProg(null);
-      abortRef.current = null;
+      exportAbortRef.current = null;
     }
   }
 
-  async function download(kind: 'mp3' | 'transcript' | 'deck' | 'full') {
+  async function download(kind: 'mp3' | 'transcript' | 'chapters' | 'deck' | 'full') {
     if (!build) return;
     try {
       if (kind === 'mp3') {
@@ -311,26 +477,40 @@ export function PresentationTool() {
         return;
       }
       if (kind === 'transcript') {
+        // Merge the SLIDE timeline into the word timeline: every segment now
+        // carries the slide on screen while it plays, and the deck's slides ride
+        // along as chapters. Built from the LIVE slides, so edited titles export.
+        const timed = buildTimedTranscript(slides, build.transcript, build.durationSeconds);
         const json = {
           source: fileName ?? 'pasted text',
           voice: build.voice,
           durationSeconds: build.durationSeconds,
-          segments: build.transcript.map((s) => ({
-            index: s.index,
-            start: s.start,
-            end: s.end,
-            timeStart: formatTimecode(s.start),
-            timeEnd: formatTimecode(s.end),
-            text: s.text,
-            rawText: s.raw,
-          })),
+          slideCount: timed.slideCount,
+          segmentCount: timed.segmentCount,
+          // The slide timeline — start/end/title per slide, as chapters.
+          slides: timed.slides,
+          // The word timeline — each segment tagged with its on-screen slide.
+          segments: timed.segments,
         };
         await saveTextFile({
           suggestedName: `${baseName()}.transcript.json`,
           data: JSON.stringify(json, null, 2),
           mime: 'application/json',
-          description: 'Transcript JSON',
+          description: 'Transcript JSON (slide-synced)',
           extensions: ['.json'],
+        });
+        return;
+      }
+      if (kind === 'chapters') {
+        // WebVTT chapter track for the slides — drop it beside the MP4 for a
+        // clickable "jump to slide N" seek bar in any standard player.
+        const timed = buildTimedTranscript(slides, build.transcript, build.durationSeconds);
+        await saveTextFile({
+          suggestedName: `${baseName()}.chapters.vtt`,
+          data: toChapterVtt(timed),
+          mime: 'text/vtt',
+          description: 'Slide chapters (WebVTT)',
+          extensions: ['.vtt'],
         });
         return;
       }
@@ -356,8 +536,12 @@ export function PresentationTool() {
     }
   }
 
-  const pct = prog ? Math.round(prog.fraction * 100) : null;
   const chars = text.length;
+
+  // What Auto would choose for THIS document. Recomputed as the user types so
+  // the picker's Auto card can name its suggestion honestly — and memoised on
+  // the text, because both the keyword scan and the hash walk the string.
+  const autoPicked = useMemo(() => autoSelectStyle(text, pickStyleForContent(text)), [text]);
   const aiCount = useMemo(() => slides.filter((s) => s.fromBrain).length, [slides]);
   // Unmounted rather than CSS-hidden once a deck exists: a `display:none` form
   // still ships its inputs to the DOM, and hidden-but-present fields are a
@@ -384,9 +568,10 @@ export function PresentationTool() {
         millisecond.
       </p>
 
-      {/* Once a deck exists the setup form is ~400px of scroll the user has to
-          get past every time they want the studio. Collapse it to a one-line
-          summary they can reopen, so the deck is the page. */}
+      {/* Once a deck exists the setup form is ~400px of scroll between the user
+          and the studio. Collapse it to a one-line summary — and let them close
+          it again (see the Done control below), so reopening it to change one
+          setting isn't a one-way trip back to the wall of inputs. */}
       {build && status === 'ready' && !setupOpen && (
         <button className="pv-setup-summary" onClick={() => setSetupOpen(true)}>
           <span className="pv-setup-icon">📄</span>
@@ -399,221 +584,314 @@ export function PresentationTool() {
 
       {setupVisible && (
         <div className="pv-setup">
-      {/* ── Source ───────────────────────────────────────────────────── */}
-      <div className="pg-seg" role="tablist">
-        <button
-          className={`pg-seg-btn ${inputMode === 'paste' ? 'active' : ''}`}
-          onClick={() => setInputMode('paste')}
-          disabled={busy}
-        >
-          Paste markdown
-        </button>
-        <button
-          className={`pg-seg-btn ${inputMode === 'file' ? 'active' : ''}`}
-          onClick={() => setInputMode('file')}
-          disabled={busy}
-        >
-          Upload file
-        </button>
-      </div>
-
-      {inputMode === 'paste' ? (
-        <textarea
-          className="pg-textarea"
-          placeholder="# Your document&#10;&#10;Paste markdown — headings become slides…"
-          value={text}
-          disabled={busy}
-          onChange={(e) => {
-            setText(e.target.value);
-            setFileName(null);
-          }}
-        />
-      ) : (
-        <div
-          className={`pg-drop ${dragOver ? 'over' : ''}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            const f = e.dataTransfer.files?.[0];
-            if (f) loadFile(f);
-          }}
-          onClick={() => !busy && fileInputRef.current?.click()}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".txt,.md,.markdown,.mdx,.text,.rst,text/*"
-            hidden
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) loadFile(f);
-              e.target.value = '';
-            }}
-          />
-          <div className="pg-drop-icon">🎬</div>
-          {fileName ? (
-            <>
-              <div className="pg-drop-main">{fileName}</div>
-              <div className="pg-drop-sub">{chars.toLocaleString()} characters · click to replace</div>
-            </>
-          ) : (
-            <>
-              <div className="pg-drop-main">Drop a .md or .txt file here</div>
-              <div className="pg-drop-sub">or click to browse</div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* ── Build options ────────────────────────────────────────────── */}
-      <div className="pg-mode">
-        <div className="pg-mode-head">
-          <span className="pg-mode-title">Slide density</span>
-          <span className="pg-mode-hint">How much of the document lands on each slide</span>
-        </div>
-        <div className="pg-seg" role="tablist">
-          {GRANULARITY.map((g) => (
-            <button
-              key={g.id}
-              className={`pg-seg-btn ${granularity === g.id ? 'active' : ''}`}
-              onClick={() => setGranularity(g.id)}
-              disabled={busy}
-            >
-              {g.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Narration batching — the same splitter the Text to Speech tool uses.
-          It also decides where the slide timeline can be cut, so it is exposed
-          here rather than buried. */}
-      <div className="pg-mode">
-        <div className="pg-mode-head">
-          <span className="pg-mode-title">Narration batching</span>
-          <span className="pg-mode-hint">
-            {splitMode === 'char'
-              ? 'Fast · character budget — quickest to synthesise'
-              : splitMode === 'token'
-                ? 'Precise · BPE-token budget (tiktoken) — tighter fit to the model window'
-                : 'Smart · sentence boundaries (abbreviation & decimal aware) — slides change on a natural pause'}
-          </span>
-        </div>
-        <div className="pg-seg" role="tablist">
-          {(['char', 'token', 'sentence'] as const).map((m) => (
-            <button
-              key={m}
-              className={`pg-seg-btn ${splitMode === m ? 'active' : ''}`}
-              role="tab"
-              aria-selected={splitMode === m}
-              onClick={() => setSplitMode(m)}
-              disabled={busy}
-            >
-              {m === 'char' ? 'Fast · chars' : m === 'token' ? 'Precise · tokens' : 'Smart · sentences'}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {estimate && (
-        <>
-          <div className="pg-estimate">
-            <span className="pg-estimate-mode">
-              {splitMode === 'char' ? `≤${DEFAULT_BATCH_CHARS} ch` : `≤${DEFAULT_BATCH_TOKENS} tok`}
-            </span>
-            <span>·</span>
-            <span className="pg-estimate-mode">
-              {estimate.exact ? '' : '~'}
-              {estimate.slideCount} slide{estimate.slideCount === 1 ? '' : 's'}
-            </span>
-            <span>·</span>
-            <span>{chars.toLocaleString()} chars</span>
-            <span>·</span>
-            <span>~{fmtClock(estimate.seconds)} narration</span>
-          </div>
-          {estimate.seconds > LONG_EXPORT_SECONDS && (
-            <div className="pv-warn">
-              That's a long deck — roughly {fmtClock(estimate.seconds)} of narration. Synthesising the voice is the slow
-              part; video export encodes much faster than real time.
+          {/* The escape hatch out of a reopened form. Without it the only way
+              back to the deck was a full rebuild. */}
+          {build && status === 'ready' && (
+            <div className="pv-setup-head">
+              <span className="pv-setup-head-title">Build settings</span>
+              <button className="btn ghost pv-reset" onClick={() => setSetupOpen(false)} disabled={busy}>
+                Done
+              </button>
             </div>
           )}
-        </>
-      )}
 
-      <div className="pg-controls">
-        <label className="pg-ctl">
-          <span>Voice</span>
-          <select className="model-select" value={voice} disabled={busy} onChange={(e) => setVoice(e.target.value)}>
-            {Object.keys(KOKORO_VOICE_SID).map((v) => (
-              <option key={v} value={v}>
-                {v}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="pg-ctl">
-          <span>Speed · {speed.toFixed(2)}×</span>
-          <input
-            type="range"
-            min={0.5}
-            max={1.5}
-            step={0.05}
-            value={speed}
-            disabled={busy}
-            onChange={(e) => setSpeed(Number(e.target.value))}
-          />
-        </label>
-      </div>
+          {/* ── 1 · Source ─────────────────────────────────────────────── */}
+          <section className="pv-step">
+            <h4 className="pv-step-title">Source</h4>
+            <Segmented
+              label="Where the document comes from"
+              options={SOURCE_OPTIONS}
+              value={inputMode}
+              onChange={setInputMode}
+              disabled={busy}
+            />
 
-      <label className="pv-check">
-        <input
-          type="checkbox"
-          checked={useBrain && brainReady}
-          disabled={busy || !brainReady}
-          onChange={(e) => setUseBrain(e.target.checked)}
-        />
-        <span>
-          Let the on-device brain write each slide
-          {!brainReady && <em className="pv-note-inline"> — model not installed; slides come from the document structure</em>}
-        </span>
-      </label>
+            {inputMode === 'paste' ? (
+              <textarea
+                className="pg-textarea"
+                placeholder="# Your document&#10;&#10;Paste markdown — headings become slides…"
+                value={text}
+                disabled={busy}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  setFileName(null);
+                }}
+              />
+            ) : (
+              <div
+                className={`pg-drop ${dragOver ? 'over' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) loadFile(f);
+                }}
+                onClick={() => !busy && fileInputRef.current?.click()}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,.md,.markdown,.mdx,.text,.rst,text/*"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) loadFile(f);
+                    e.target.value = '';
+                  }}
+                />
+                <div className="pg-drop-icon">🎬</div>
+                {fileName ? (
+                  <>
+                    <div className="pg-drop-main">{fileName}</div>
+                    <div className="pg-drop-sub">{chars.toLocaleString()} characters · click to replace</div>
+                  </>
+                ) : (
+                  <>
+                    <div className="pg-drop-main">Drop a .md or .txt file here</div>
+                    <div className="pg-drop-sub">or click to browse</div>
+                  </>
+                )}
+              </div>
+            )}
+          </section>
 
-      {/* ── Action ───────────────────────────────────────────────────── */}
-      {!busy ? (
-        <button className="btn block pg-generate" onClick={() => void generate()} disabled={!text.trim() || exporting}>
-          {build ? 'Rebuild presentation' : 'Build presentation'}
-        </button>
-      ) : (
-        <button className="btn ghost block pg-generate" onClick={cancel}>
-          Cancel
-        </button>
-      )}
+          {/* ── 2 · Slides ─────────────────────────────────────────────── */}
+          <section className="pv-step">
+            <h4 className="pv-step-title">
+              Slides
+              <span className="pv-step-hint">How much of the document lands on each one</span>
+            </h4>
+            <Segmented
+              label="Slide density"
+              options={GRANULARITY}
+              value={granularity}
+              onChange={setGranularity}
+              disabled={busy}
+            />
+            <Toggle
+              checked={useBrain && brainReady}
+              disabled={busy || !brainReady}
+              onChange={setUseBrain}
+            >
+              Let the on-device brain write each slide
+              {!brainReady && (
+                <em className="pv-note-inline"> — model not installed; slides come from the document structure</em>
+              )}
+            </Toggle>
+          </section>
 
+          {/* ── 3 · Visual style ───────────────────────────────────────────
+              Chosen BEFORE the build, not only afterwards in the Design modal:
+              it is a decision about the artefact you're asking for, and the
+              cards run the real renderer so the choice is made by looking
+              rather than by reading adjectives. Auto is the default — the deck
+              picks from the document, and picks the SAME style again for the
+              same text. */}
+          <section className="pv-step">
+            <h4 className="pv-step-title">
+              Visual style
+              <span className="pv-step-hint">Texture, shapes and type for every slide</span>
+            </h4>
+            <StylePicker
+              theme={theme}
+              onChange={setTheme}
+              autoPick={autoPicked}
+              autoUsesBrain={useBrain && brainReady}
+              onChooseAuto={() => setTheme((t) => ({ ...applyVisualStyle(t, autoPicked), styleId: AUTO_STYLE_ID }))}
+            />
+          </section>
+
+          {/* ── 4 · Voice ──────────────────────────────────────────────── */}
+          <section className="pv-step">
+            <h4 className="pv-step-title">
+              Voice
+              <span className="pv-step-hint">Narration is synthesised on-device</span>
+            </h4>
+            <div className="pg-controls">
+              <label className="pg-ctl">
+                <span>Voice</span>
+                <select className="model-select" value={voice} disabled={busy} onChange={(e) => setVoice(e.target.value)}>
+                  {Object.keys(KOKORO_VOICE_SID).map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="pg-ctl">
+                <span>Speed · {speed.toFixed(2)}×</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={1.5}
+                  step={0.05}
+                  value={speed}
+                  disabled={busy}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                />
+              </label>
+            </div>
+          </section>
+
+          {/* ── Advanced ───────────────────────────────────────────────────
+              Narration batching decides where the slide timeline may be cut, so
+              it genuinely matters — but 'sentence' is right for prose and the
+              other two are for people who already know why they want them.
+              Folded away rather than removed. */}
+          <section className="pv-step">
+            <button
+              className="pv-disclosure"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((v) => !v)}
+            >
+              <span className="pv-disclosure-caret">{advancedOpen ? '▾' : '▸'}</span>
+              Advanced · narration batching
+              {!advancedOpen && (
+                <span className="pv-disclosure-value">
+                  {SPLIT_OPTIONS.find((o) => o.id === splitMode)?.label}
+                </span>
+              )}
+            </button>
+            {advancedOpen && (
+              <>
+                <Segmented
+                  label="Narration batching"
+                  options={SPLIT_OPTIONS}
+                  value={splitMode}
+                  onChange={setSplitMode}
+                  disabled={busy}
+                />
+                <p className="pv-note">{SPLIT_OPTIONS.find((o) => o.id === splitMode)?.hint}</p>
+              </>
+            )}
+          </section>
+
+          {/* ── Overheating guard ───────────────────────────────────────────
+              A long deck pins the GPU for minutes; on a thin laptop the fans
+              max out and the chassis gets hot. After N heavy units (slides +
+              audio) the build pauses to cool. Both numbers are the user's; set
+              "every" to 0 to turn the automatic cooldown off (manual Pause stays). */}
+          <section className="pv-step">
+            <h4 className="pv-step-title">
+              🌡 Overheating guard
+              <span className="pv-step-hint">Pause the build periodically so your machine can cool</span>
+            </h4>
+            <div className="pv-cooldown">
+              <label className="pv-cooldown-field">
+                <span>Pause for</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={cooldownSeconds}
+                  disabled={busy}
+                  onChange={(e) => updateCooldownSeconds(e.target.valueAsNumber)}
+                />
+                <span>s</span>
+              </label>
+              <label className="pv-cooldown-field">
+                <span>every</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={999}
+                  value={cooldownEvery}
+                  disabled={busy}
+                  onChange={(e) => updateCooldownEvery(e.target.valueAsNumber)}
+                />
+                <span>slides</span>
+              </label>
+            </div>
+            <p className="pv-note">
+              {cooldownEvery > 0
+                ? `Cools ${cooldownSeconds}s after every ${cooldownEvery} slides written or narrated. You can also pause by hand any time.`
+                : 'Automatic cooldown off — use the Pause button during a build if it gets hot.'}
+            </p>
+          </section>
+
+          {estimate && (
+            <>
+              <div className="pg-estimate">
+                <span className="pg-estimate-mode">
+                  {splitMode === 'char' ? `≤${DEFAULT_BATCH_CHARS} ch` : `≤${DEFAULT_BATCH_TOKENS} tok`}
+                </span>
+                <span>·</span>
+                <span className="pg-estimate-mode">
+                  {estimate.exact ? '' : '~'}
+                  {estimate.slideCount} slide{estimate.slideCount === 1 ? '' : 's'}
+                </span>
+                <span>·</span>
+                <span>{chars.toLocaleString()} chars</span>
+                <span>·</span>
+                <span>~{fmtClock(estimate.seconds)} narration</span>
+              </div>
+              {estimate.seconds > LONG_EXPORT_SECONDS && (
+                <div className="pv-warn">
+                  That's a long deck — roughly {fmtClock(estimate.seconds)} of narration. Synthesising the voice is the
+                  slow part; video export encodes much faster than real time.
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Action ───────────────────────────────────────────────────── */}
+          {!busy ? (
+            <button className="btn block pg-generate" onClick={() => void generate()} disabled={!text.trim() || exporting}>
+              {build ? 'Rebuild presentation' : 'Build presentation'}
+            </button>
+          ) : (
+            <div className="pv-build-actions">
+              <button className="btn ghost pg-generate" onClick={cancelBuild}>
+                Cancel
+              </button>
+              {/* Pause is for the SLIDE build only — the one-time model download
+                  has no per-unit loop to hold, just its own cancel. */}
+              {status === 'building' && (
+                <button className="btn ghost pv-pause" onClick={togglePause}>
+                  {governorSnap?.paused ? '▶ Resume' : '⏸ Pause'}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {busy && (
-        <div className="pg-progress">
-          <div className="pg-bar">
-            <div className={`pg-bar-fill ${pct == null ? 'indet' : ''}`} style={pct == null ? undefined : { width: `${pct}%` }} />
-          </div>
-          <div className="pg-progress-row">
-            <span className="pg-progress-msg">
-              {status === 'model'
-                ? `Downloading the voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
-                : (prog?.message ?? 'Starting…')}
-            </span>
-            {pct != null && <span className="pg-progress-pct">{pct}%</span>}
-          </div>
-        </div>
+        <ProgressBar
+          fraction={status === 'model' && modelPct != null ? modelPct / 100 : prog ? prog.fraction : null}
+          message={
+            governorSnap?.status === 'cooling'
+              ? `❄ Cooling down · ${governorSnap.coolingSecondsLeft}s`
+              : governorSnap?.paused
+                ? '⏸ Paused'
+                : status === 'model'
+                  ? `Downloading the voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
+                  : (prog?.message ?? 'Starting…')
+          }
+          detail={
+            governorSnap?.status === 'cooling'
+              ? 'Letting your machine cool so it does not overheat — the build resumes on its own.'
+              : governorSnap?.paused
+                ? 'Paused to cool down. Resume when you are ready.'
+                : status === 'model'
+                  ? 'Cancel stops the download — nothing is kept part-way.'
+                  : undefined
+          }
+        />
       )}
 
-      {error && <div className="pg-error">⚠ {error}</div>}
+      {/* role=alert: a build can fail minutes after the click, by which time the
+          user is looking elsewhere. Silence would read as "still working". */}
+      {error && (
+        <div className="pg-error" role="alert">
+          ⚠ {error}
+        </div>
+      )}
 
       {/* ── Studio ───────────────────────────────────────────────────── */}
       {build && status === 'ready' && slides.length > 0 && (
@@ -623,6 +901,22 @@ export function PresentationTool() {
             <span className="pg-result-meta">
               {slides.length} slides · {formatTimecode(build.durationSeconds).slice(3, 8)} · {fmtBytes(build.audioBytes)}
               {aiCount > 0 && ` · ${aiCount} AI-written`}
+              {/* Only ever shown when the offset-exact mapping FAILED. Saying
+                  "synced" on every successful build would be noise; saying
+                  nothing when it broke would be a lie of omission — the deck
+                  would claim a precision it no longer has. */}
+              {/* Optional-chained: a deck restored from an older export predates
+                  the alignment report, and "no report" means "nothing to warn
+                  about", not "crash the studio". */}
+              {build.alignment?.exact === false && (
+                <em
+                  className="pv-note-inline"
+                  title={build.alignment.issues.map((i) => i.detail).join('\n')}
+                >
+                  {' '}
+                  · timings approximate
+                </em>
+              )}
             </span>
           </div>
 
@@ -636,7 +930,9 @@ export function PresentationTool() {
 
           {/* The primary way in to every visual decision. Sits directly under
               the stage so "I don't like how that looks" has one obvious next
-              click, rather than a hunt through two panels of controls. */}
+              click, rather than a hunt through two panels of controls. It is
+              deliberately NOT one of the tabs below: those swap what you're
+              looking at, this opens a modal over it. */}
           <button className="btn block pv-design-open" onClick={() => setDesignOpen(true)}>
             🎨 Design — templates, colours &amp; motion
           </button>
@@ -656,60 +952,90 @@ export function PresentationTool() {
             />
           )}
 
-          {/* ── Export ───────────────────────────────────────────────────
-              Directly under the stage and the Design button, ABOVE the content
-              editor. These are the actions the user came for; burying them
-              under a long panel of controls meant scrolling past everything to
-              find them (and the last row fell off the bottom entirely). */}
-          <div className="pv-export">
-            {exporting ? (
-              <>
-                <div className="pg-bar">
-                  <div className="pg-bar-fill" style={{ width: `${Math.round((videoProg?.fraction ?? 0) * 100)}%` }} />
-                </div>
-                <div className="pg-progress-row">
-                  <span className="pg-progress-msg">{videoProg?.message}</span>
-                  <button className="btn ghost pv-reset" onClick={cancel}>
-                    Cancel
-                  </button>
-                </div>
-                <div className="pg-progress-sub">Encoding with WebCodecs — keep this panel open.</div>
-              </>
-            ) : (
-              <>
-                <button className="btn block pg-generate" onClick={() => void exportVideo()}>
-                  🎬 Export narrated video
-                </button>
-                <div className="pg-result-actions">
-                  <button className="btn ghost pg-download" onClick={() => void download('mp3')}>
-                    ⬇ MP3
-                  </button>
-                  <button className="btn ghost pg-download" onClick={() => void download('transcript')}>
-                    ⬇ Transcript
-                  </button>
-                  <button
-                    className="btn ghost pg-download"
-                    onClick={() => void download('deck')}
-                    title="Curated timeline: one entry per slide with its timings"
-                  >
-                    ⬇ Deck JSON
-                  </button>
-                  <button
-                    className="btn ghost pg-download"
-                    onClick={() => void download('full')}
-                    title="Everything: every slide field verbatim, plus the theme, sections, transcript and resolved icons"
-                  >
-                    ⬇ Full slides JSON
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+          {/* ── Studio panels ───────────────────────────────────────────
+              Export and slide-editing used to stack, which put the export row
+              — the whole point of the tool — below a full editor's worth of
+              inputs. As tabs they're peers: one click either way, and only one
+              panel's controls are ever on screen. Export leads because it is
+              the terminal action. */}
+          <Tabs
+            className="pg-seg pv-studio-tabs"
+            idPrefix="pv-studio"
+            label="Studio panel"
+            options={STUDIO_TABS}
+            value={studioTab}
+            onChange={setStudioTab}
+            disabled={exporting}
+          />
 
-          {/* ── Content editing ──────────────────────────────────────────
-              Text lives here; every VISUAL choice lives in the Design modal.
+          {studioTab === 'export' && (
+            <div
+              className="pv-export"
+              id={tabPanelId('pv-studio', 'export')}
+              role="tabpanel"
+              aria-labelledby="pv-studio-tab-export"
+            >
+              {exporting ? (
+                <ProgressBar
+                  fraction={videoProg?.fraction ?? 0}
+                  message={videoProg?.message}
+                  detail="Encoding with WebCodecs — keep this panel open."
+                  action={
+                    <button className="btn ghost pv-reset" onClick={cancelExport}>
+                      Cancel
+                    </button>
+                  }
+                />
+              ) : (
+                <>
+                  <button className="btn block pg-generate" onClick={() => void exportVideo()}>
+                    🎬 Export narrated video
+                  </button>
+                  <div className="pg-result-actions">
+                    <button className="btn ghost pg-download" onClick={() => void download('mp3')}>
+                      ⬇ MP3
+                    </button>
+                    <button
+                      className="btn ghost pg-download"
+                      onClick={() => void download('transcript')}
+                      title="Word timeline synced to slides: every segment tagged with the slide on screen, plus the slide chapter list"
+                    >
+                      ⬇ Transcript
+                    </button>
+                    <button
+                      className="btn ghost pg-download"
+                      onClick={() => void download('chapters')}
+                      title="WebVTT chapter track — drop beside the MP4 for a clickable “jump to slide” seek bar"
+                    >
+                      ⬇ Chapters (VTT)
+                    </button>
+                    <button
+                      className="btn ghost pg-download"
+                      onClick={() => void download('deck')}
+                      title="Curated timeline: one entry per slide with its timings"
+                    >
+                      ⬇ Deck JSON
+                    </button>
+                    <button
+                      className="btn ghost pg-download"
+                      onClick={() => void download('full')}
+                      title="Everything: every slide field verbatim, plus the theme, sections, transcript and resolved icons"
+                    >
+                      ⬇ Full slides JSON
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Text lives here; every VISUAL choice lives in the Design modal.
               Splitting them this way means neither surface repeats the other. */}
-          {slides[activeIndex] && <SlideEditor slide={slides[activeIndex]} onChange={patchSlide} />}
+          {studioTab === 'slide' && slides[activeIndex] && (
+            <div id={tabPanelId('pv-studio', 'slide')} role="tabpanel" aria-labelledby="pv-studio-tab-slide">
+              <SlideEditor slide={slides[activeIndex]} onChange={patchSlide} />
+            </div>
+          )}
         </div>
       )}
     </div>
