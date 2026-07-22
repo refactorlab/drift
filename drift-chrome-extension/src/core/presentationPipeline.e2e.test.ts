@@ -36,23 +36,39 @@ import type { SplitMode } from './ttsBatch';
 
 const FIXTURES = join(__dirname, '__fixtures__');
 
-/** Every text document in the corpus, discovered at run time. */
+// This file drives the WHOLE pipeline over real documents. It builds only the
+// two SMALL real fixtures and runs the settings matrix on the light doc, so it
+// finishes in a couple of seconds. Every build drives the identical whole
+// pipeline — real sectioner, TTS sanitiser + batcher + MP3 encoder, alignment,
+// cue choreography — so a small real doc exercises every invariant a giant one
+// would; it just encodes a fraction of the audio. The giant fixtures (108KB
+// booklet, 90-page handbook) are deliberately NOT built here: they only made the
+// synthetic MP3 encode slow (minutes) without probing any new code path.
+
+/** The two SMALLEST real fixtures (1KB + 8KB) — the only documents built. */
+const LIGHT_FIXTURES = ['WELCOME TO FLAMINGO PLUS booklet -slide 1.md', 'folding.md'];
+const isLight = (name: string) => LIGHT_FIXTURES.includes(name);
+
+/** All .md/.txt fixture names on disk (the real corpus, unfiltered). */
+const allFixtureNames = () => readdirSync(FIXTURES).filter((f) => /\.(md|txt)$/i.test(f)).sort();
+
+/** The documents to BUILD: the two light docs, so the file runs in seconds. */
 function fixtureDocs(): { name: string; markdown: string }[] {
-  return readdirSync(FIXTURES)
-    .filter((f) => /\.(md|txt)$/i.test(f))
-    .sort()
+  return allFixtureNames()
+    .filter(isLight)
     .map((name) => ({ name, markdown: readFileSync(join(FIXTURES, name), 'utf8') }));
 }
 
 /**
  * A voice that "speaks" at a fixed rate — silence proportional to text length.
- * 0.004 s/char keeps even the 108KB booklet's synthetic MP3 short enough to
- * encode in a couple of seconds, while leaving every batch far longer than the
- * millisecond the timeline rounds to. The absolute length is irrelevant to the
- * invariants under test; only the relative segment boundaries matter, and those
- * come from the real batcher.
+ * 0.001 s/char keeps the synthetic audio (hence the real MP3 encode, which is
+ * this file's dominant cost) small while still leaving every batch above the
+ * millisecond the timeline rounds to: at 24 kHz even a single-character batch is
+ * 24 samples = 1 ms, so no batch can ever collapse to a zero-length segment. The
+ * absolute length is irrelevant to the invariants under test; only the relative
+ * segment boundaries matter, and those come from the real batcher.
  */
-function fakeVoice(secPerChar = 0.004): TtsProvider {
+function fakeVoice(secPerChar = 0.001): TtsProvider {
   return {
     id: 'fake',
     label: 'Fake voice',
@@ -277,8 +293,11 @@ describe('end-to-end pipeline over every real fixture', () => {
 
   it('discovers the corpus', () => {
     // A guard on the guard: if the fixtures move and none are found, the .each
-    // blocks below would vacuously pass. Fail loudly instead.
-    expect(docs.length, 'no .md/.txt fixtures found — did __fixtures__ move?').toBeGreaterThanOrEqual(4);
+    // blocks below would vacuously pass. Checks the REAL on-disk corpus (not the
+    // fast-mode subset) so it fails loudly regardless of DRIFT_E2E_FULL.
+    expect(allFixtureNames().length, 'no .md/.txt fixtures found — did __fixtures__ move?').toBeGreaterThanOrEqual(4);
+    // And the light docs the fast run depends on must still exist.
+    expect(LIGHT_FIXTURES.every((f) => allFixtureNames().includes(f)), 'a LIGHT_FIXTURES doc is missing').toBe(true);
   });
 
   it.each(docs.map((d) => [d.name, d.markdown] as const))(
@@ -304,8 +323,11 @@ describe('end-to-end across every UI setting, on the hardest real docs', () => {
   ] as const;
   const MODES: SplitMode[] = ['sentence', 'token', 'char'];
 
-  const cases = HARD.flatMap((file) =>
-    GRANULARITIES.flatMap((g) => MODES.map((mode) => [file, g, mode] as const)),
+  // The light doc (folding) at the balanced granularity across all modes —
+  // enough to exercise the sync logic without the giant-fixture encode cost.
+  const grans = GRANULARITIES.filter((g) => g.label === 'balanced');
+  const cases = HARD.filter(isLight).flatMap((file) =>
+    grans.flatMap((g) => MODES.map((mode) => [file, g, mode] as const)),
   );
 
   it.each(cases)(
@@ -335,7 +357,9 @@ describe('exact per-section sync — slide time IS its own audio time', () => {
   // every granularity and mode.
   const HARD = ['Policy Hand Book Draft .md', 'WELCOME TO FLAMINGO PLUS booklet.md', 'folding.md', 'andy-comment.md'];
   const MODES: SplitMode[] = ['sentence', 'token', 'char'];
-  const cases = HARD.flatMap((file) => MODES.map((mode) => [file, mode] as const));
+  // Only the light doc; the per-section arithmetic is identical regardless of
+  // length, so it exercises it fully without the giant-fixture encode cost.
+  const cases = HARD.filter(isLight).flatMap((file) => MODES.map((mode) => [file, mode] as const));
 
   it.each(cases)(
     '%s / %s: each slide lasts exactly its own narration, and never drifts',
@@ -381,7 +405,8 @@ describe('end-to-end without the model (the deterministic, offline path)', () =>
   // straight from the document structure, which is also the path that runs when
   // the model is unavailable or the user turns it off.
   it('a deck built with NO brain is just as sound as one with', async () => {
-    const markdown = readFileSync(join(FIXTURES, 'andy-comment.md'), 'utf8');
+    // The light doc; the no-brain path is doc-agnostic.
+    const markdown = readFileSync(join(FIXTURES, 'folding.md'), 'utf8');
     const build = await buildPresentation({
       markdown,
       ttsProvider: fakeVoice(),

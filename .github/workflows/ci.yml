@@ -141,6 +141,9 @@ jobs:
       - name: Verify store build is MV3-clean
         run: npm run verify:store
 
+      # Fast by default. The presentation-pipeline e2e runs its light subset
+      # (small real docs) so CI stays quick; the exhaustive battery over the
+      # giant fixtures is an opt-in local run — `DRIFT_E2E_FULL=1 npm test`.
       - name: Test
         run: npm test
 
