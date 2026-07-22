@@ -74,6 +74,13 @@ export type BatchOptions = {
    *  loop by buildPresentation so the count is continuous. Omit for no throttle
    *  (the plain TTS tool). */
   governor?: GenerationGovernor;
+  /** Silence (ms) inserted after each spoken sentence that ends with '.'. Honoured
+   *  ONLY by the per-section deck path ({@link synthesizeSectionsToMp3} /
+   *  {@link resynthesizeSection}); the flat {@link synthesizeToMp3} ignores it.
+   *  When > 0 the deck synthesises ONE sentence per batch so the pause can fall
+   *  after each; 0 restores multi-sentence packing and inserts nothing. Omitted →
+   *  {@link DEFAULT_SENTENCE_PAUSE_MS} (see {@link clampSentencePauseMs}). */
+  sentencePauseMs?: number;
 };
 
 /** One timed span of the MP3: which text plays from `start` to `end` seconds.
@@ -113,6 +120,52 @@ export const DEFAULT_BATCH_CHARS = 600;
 /** 120 BPE tokens ≈ 330–430 chars — a tight, safe fraction of Kokoro's window. */
 export const DEFAULT_BATCH_TOKENS = 120;
 export const DEFAULT_MP3_KBPS = 96;
+
+// ── Sentence pause ───────────────────────────────────────────────────────────
+// A configurable beat inserted after every spoken sentence — a unit that ends
+// with '.'. It exists for narrated DECKS, where a short silence between sentences
+// reads as deliberate pacing instead of a rushed, run-on read. It is inserted as
+// literal silence (zero PCM), so it needs no engine support and rides the SAME
+// gapless encoder as the speech; the silence is counted into that sentence's
+// transcript segment, so a slide's on-screen window grows to include the pause
+// automatically — exactly the mechanism `holdSeconds` already uses.
+//
+// WHY IT FORCES ONE SENTENCE PER BATCH (see {@link splitIntoSentenceUnits}):
+// Kokoro synthesises a multi-sentence batch as ONE clip, and we can't splice
+// silence into the middle of a returned clip without knowing each sentence's
+// sample offset. So to place a pause after EVERY sentence — not just the ones that
+// happen to land on a batch boundary — the deck path synthesises one sentence per
+// batch while the pause is on. That is more synth calls (the cost of the feature);
+// a pause of 0 keeps the faster multi-sentence packing and inserts nothing.
+export const DEFAULT_SENTENCE_PAUSE_MS = 1000;
+/** A ceiling so a mistyped value can't wedge a deck with minutes of dead air. */
+export const MAX_SENTENCE_PAUSE_MS = 5000;
+
+/** Normalise a requested sentence pause to an integer millisecond count in
+ *  [0, {@link MAX_SENTENCE_PAUSE_MS}]. Undefined/NaN → the default; negatives → 0
+ *  (off). Every reader of the pause funnels through here, so the split decision and
+ *  the silence length can never disagree about whether the feature is on. */
+export function clampSentencePauseMs(ms: number | undefined): number {
+  if (ms == null || !Number.isFinite(ms)) return DEFAULT_SENTENCE_PAUSE_MS;
+  return Math.max(0, Math.min(MAX_SENTENCE_PAUSE_MS, Math.round(ms)));
+}
+
+/** Does this unit END a sentence? After the sanitiser folds every terminator to
+ *  '.', a trailing '.' is the whole test — a mid-sentence clause from the oversize
+ *  escalation path ends with ',' (or is a bare word), and must NOT earn a pause.
+ *  Fed the INPUT batch text, never the provider's `spoken`: `prepareForTts` appends
+ *  a '.' to everything it emits, so `spoken` always ends with one. */
+export function endsSentence(text: string): boolean {
+  return /\.$/.test(text.trimEnd());
+}
+
+/** Silence samples to append after a batch: none when the pause is off or the batch
+ *  is not a sentence end, otherwise `pauseMs` converted at `sampleRate`. `pauseMs`
+ *  is assumed already {@link clampSentencePauseMs}-normalised. */
+export function sentencePauseSamples(batchText: string, pauseMs: number, sampleRate: number): number {
+  if (pauseMs <= 0 || !endsSentence(batchText)) return 0;
+  return Math.round((pauseMs / 1000) * sampleRate);
+}
 
 // ── Kokoro window safety ────────────────────────────────────────────────────
 // Kokoro's model context is 512 tokens, and kokoro-js@1.2.1 tokenizes every
@@ -302,6 +355,36 @@ export function splitIntoBatchesBySentences(text: string, batchTokens = DEFAULT_
 }
 
 /**
+ * ONE sentence per batch — the split the sentence-pause feature needs so a beat can
+ * be placed after EACH sentence rather than only where a multi-sentence batch
+ * happens to break (see the "Sentence pause" note above).
+ *
+ * Sentence boundaries come from the SAME abbreviation/decimal-aware AST as
+ * {@link splitIntoBatchesBySentences} (so "St." or "3.14" never false-splits), but
+ * sentences are NEVER packed together. An oversize sentence still escalates to
+ * clauses (`,;:—`) → words via {@link packUnits}; only its FINAL piece keeps the
+ * '.', so — via {@link endsSentence} — only that piece earns the pause. Every other
+ * escalated piece ends with ',' or is a bare word and stays pause-free.
+ *
+ * Content-preserving exactly like the other splitters: every word lands in one
+ * batch and order is kept, so {@link alignRawSegments} still tiles the source
+ * (`slices.join('') === text`). Returns `[]` for text with nothing speakable.
+ */
+export function splitIntoSentenceUnits(text: string, budgetTokens = DEFAULT_BATCH_TOKENS): string[] {
+  const prepared = prepareForTts(text, undefined, { preserveNumbers: true });
+  if (!prepared.trim()) return [];
+  const fits = withSpokenCeiling((s) => countTokens(s) <= budgetTokens);
+  const sentences = split(prepared)
+    .filter((n) => n.type !== SentenceSplitterSyntax.WhiteSpace)
+    .map((n) => n.raw.trim())
+    .filter(Boolean);
+  // packUnits([one], fits) === [one] when the sentence fits, or its clause/word
+  // escalation when it doesn't — so a normal sentence is one batch and a giant one
+  // is safely chopped, with no two sentences ever sharing a batch.
+  return sentences.flatMap((s) => packUnits([s], fits));
+}
+
+/**
  * Align cleaned `batches` back to contiguous, gapless slices of the ORIGINAL raw
  * text — so each synthesis segment can carry the verbatim source it came from.
  * Splitting itself is untouched; this is a pure post-step over its output.
@@ -386,13 +469,21 @@ export function splitSectionsForSpeech(
   sectionTexts: string[],
   mode: SplitMode = 'sentence',
   budget?: number,
+  opts: { perSentence?: boolean } = {},
 ): SectionSpeech[] {
-  const splitOne = (text: string): string[] =>
-    mode === 'char'
+  const splitOne = (text: string): string[] => {
+    // `perSentence` (the sentence-pause path) overrides the packing MODE — the
+    // whole point is one sentence per batch — but keeps the token safety ceiling.
+    // The char budget is meaningless there, so fall back to the token budget.
+    if (opts.perSentence) {
+      return splitIntoSentenceUnits(text, mode === 'char' ? DEFAULT_BATCH_TOKENS : (budget ?? DEFAULT_BATCH_TOKENS));
+    }
+    return mode === 'char'
       ? splitIntoBatches(text, budget ?? DEFAULT_BATCH_CHARS)
       : mode === 'token'
         ? splitIntoBatchesByTokens(text, budget ?? DEFAULT_BATCH_TOKENS)
         : splitIntoBatchesBySentences(text, budget ?? DEFAULT_BATCH_TOKENS);
+  };
 
   return sectionTexts.map((text, index) => {
     const batches = splitOne(text);
@@ -610,39 +701,247 @@ export async function synthesizeSectionsToMp3(
   sectionTexts: string[],
   provider: TtsProvider,
   opts: BatchOptions = {},
-): Promise<BatchResult> {
+): Promise<BatchResult & { perSection: SectionAudio[] }> {
   const mode: SplitMode = opts.mode ?? 'sentence';
   throwIfAborted(opts.signal);
-  (opts.onProgress ?? (() => {}))({ phase: 'preparing', message: 'Preparing text…', fraction: 0 });
+  const report = opts.onProgress ?? (() => {});
+  report({ phase: 'preparing', message: 'Preparing text…', fraction: 0 });
 
   const budget = mode === 'char' ? (opts.batchChars ?? DEFAULT_BATCH_CHARS) : (opts.batchTokens ?? DEFAULT_BATCH_TOKENS);
-  const speech = splitSectionsForSpeech(sectionTexts, mode, budget);
+  // A non-zero sentence pause needs one sentence per batch (so silence can follow
+  // each); synthSectionToPcm then reads the same `opts.sentencePauseMs` to size it.
+  const pauseMs = clampSentencePauseMs(opts.sentencePauseMs);
+  const speech = splitSectionsForSpeech(sectionTexts, mode, budget, { perSentence: pauseMs > 0 });
+  const governor = opts.governor ?? passthroughGovernor();
+  const totalBatches = speech.reduce((n, s) => n + s.batches.length, 0);
+  // Preserve the deck-path contract: an all-silent document is an error, not a
+  // zero-length MP3 (a `---`-only or heading-only input has nothing to narrate).
+  if (totalBatches === 0) throw new Error('Nothing to speak — the input is empty after cleanup.');
 
-  // Lay the per-section batches end to end, pairing each with its OWN section's
-  // verbatim slice (1:1). A silent section has slices but no batch; since its text
-  // holds no speakable characters, fold it into the previous segment's slice —
-  // or, if it leads the deck, hold it for the first real segment. Either way the
-  // slices still concatenate to the joined section text, and no word crosses a slide.
-  const batches: string[] = [];
-  const rawSegments: string[] = [];
-  let lead = '';
-  for (const sec of speech) {
+  // Synthesise EACH section to its own PCM + per-batch structure, retaining it so
+  // a later edit can re-synthesise just one section and re-encode the deck from
+  // the rest (see reassembleSections / the narration editor). Progress + the
+  // thermal governor run across the flattened batch count, exactly as before.
+  const perSection: SectionAudio[] = [];
+  let done = 0;
+  for (let s = 0; s < speech.length; s++) {
+    perSection.push(
+      await synthSectionToPcm(sectionTexts[s], speech[s], provider, opts, governor, {
+        base: done,
+        total: totalBatches,
+        report,
+      }),
+    );
+    done += speech[s].batches.length;
+  }
+
+  // The build IS a reassemble of freshly-synthesised sections — so the master MP3
+  // and its transcript are produced by the SAME code path a re-apply uses, which
+  // is what makes gaplessness and the raw-partition identical for both.
+  const result = reassembleSections(perSection, { kbps: opts.kbps });
+  report({ phase: 'done', message: `Done · ${result.durationSeconds.toFixed(1)}s`, fraction: 1 });
+  return { ...result, perSection };
+}
+
+// ── Per-section audio: the unit the narration editor edits and re-assembles ──
+
+/** One section's synthesised audio, retained so a single section can be
+ *  re-synthesised and the deck re-encoded from the rest without re-running TTS on
+ *  the unchanged sections. */
+export interface SectionAudio {
+  /** The section's asset-free text (what was/should be spoken). Owns its whole
+   *  slice of the document, so the raw-partition is reconstructable per section. */
+  text: string;
+  /** 24 kHz mono PCM for this section — every batch concatenated. Empty for a
+   *  silent section (a rule, a bare heading: text but no speakable audio). */
+  pcm: Int16Array;
+  sampleRate: number;
+  /** Per spoken batch: cleaned text, its verbatim raw slice, and sample length.
+   *  Empty for a silent section. `raw` slices tile `text` in order. */
+  batches: { text: string; raw: string; samples: number }[];
+  /** For a silent section, its verbatim text (folded into a neighbour on
+   *  assembly so the partition stays exact); '' otherwise. */
+  silentRaw: string;
+}
+
+/** Extra options an editor passes through re-synthesis. */
+export type ProgressCursor = { base: number; total: number; report: (p: BatchProgress) => void };
+
+/** One fresh {@link Mp3Encoder} over a sequence of PCM chunks → a gapless MP3.
+ *  The single-encoder-per-file invariant lives here now; feeding all sections'
+ *  PCM through ONE encoder is what keeps section seams gapless. */
+function encodePcmChunks(chunks: Int16Array[], sampleRate: number, kbps: number): Blob {
+  const encoder = new Mp3Encoder(1, sampleRate, kbps);
+  const frames: Uint8Array[] = [];
+  const BLOCK = 1152; // one MPEG frame; lamejs buffers partials across calls
+  for (const pcm of chunks) {
+    for (let i = 0; i < pcm.length; i += BLOCK) {
+      const frame = encoder.encodeBuffer(pcm.subarray(i, i + BLOCK));
+      if (frame.length) frames.push(frame);
+    }
+  }
+  const tail = encoder.flush();
+  if (tail.length) frames.push(tail);
+  return new Blob(frames as BlobPart[], { type: 'audio/mpeg' });
+}
+
+/** Synthesise ONE section's batches into a {@link SectionAudio}. Governor-gated
+ *  and progress-reported across the deck's flattened batch count via `cursor`. */
+async function synthSectionToPcm(
+  text: string,
+  speech: { batches: string[]; slices: string[] },
+  provider: TtsProvider,
+  opts: BatchOptions,
+  governor: GenerationGovernor,
+  cursor: ProgressCursor,
+): Promise<SectionAudio> {
+  const { voice, speed, signal } = opts;
+  const pauseMs = clampSentencePauseMs(opts.sentencePauseMs);
+  // A silent section: text but nothing to speak. Retain its text to fold on assembly.
+  if (!speech.batches.length) {
+    return { text, pcm: new Int16Array(0), sampleRate: KOKORO_SAMPLE_RATE, batches: [], silentRaw: speech.slices.join('') };
+  }
+
+  const chunks: Int16Array[] = [];
+  const batches: SectionAudio['batches'] = [];
+  let sampleRate = KOKORO_SAMPLE_RATE;
+
+  for (let i = 0; i < speech.batches.length; i++) {
+    throwIfAborted(signal);
+    await governor.gate(signal);
+    const n = cursor.base + i + 1;
+    cursor.report({
+      phase: 'synthesizing',
+      message: `Synthesising ${n} of ${cursor.total}…`,
+      fraction: cursor.total ? (n - 1) / cursor.total : 0,
+      batchIndex: n,
+      batchCount: cursor.total,
+    });
+    const res = await provider.synthesize({ text: speech.batches[i], voice, speed, signal, preserveNumbers: true });
+    throwIfAborted(signal);
+    governor.unitDone();
+    if (res.sampleRate) sampleRate = res.sampleRate;
+    const pcm = wavToInt16(res.wav);
+    chunks.push(pcm);
+    let samples = pcm.length;
+    // Sentence pause: append silence after a sentence-terminal batch, and COUNT it
+    // in this batch's samples so the transcript segment (hence the slide's window)
+    // includes the beat — the exact mechanism holdSeconds uses. The decision reads
+    // the INPUT batch text (speech.batches[i]), not res.spoken: prepareForTts
+    // appends a '.' to everything, so only the input distinguishes a real sentence
+    // end from an escalated mid-sentence clause.
+    const pauseSamples = sentencePauseSamples(speech.batches[i], pauseMs, sampleRate);
+    if (pauseSamples > 0) {
+      chunks.push(new Int16Array(pauseSamples));
+      samples += pauseSamples;
+    }
+    batches.push({ text: res.spoken, raw: speech.slices[i] ?? '', samples });
+  }
+
+  // Concatenate the section's batch PCM into one buffer.
+  const totalLen = chunks.reduce((n, c) => n + c.length, 0);
+  const pcm = new Int16Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    pcm.set(c, off);
+    off += c.length;
+  }
+  return { text, pcm, sampleRate, batches, silentRaw: '' };
+}
+
+/**
+ * Re-assemble a deck's audio from retained per-section PCM.
+ *
+ * THE bulletproof core: it is what the initial build runs (over freshly
+ * synthesised sections) AND what a re-apply runs (over sections with one edited),
+ * so both produce a byte-identical gapless MP3 and the same raw-partitioned
+ * transcript by construction. `holdSeconds[i]` appends that many seconds of
+ * silence after section i — the "hold this slide longer" edit — which the
+ * existing gapless + never-early timing then absorbs into that slide's window.
+ *
+ * Rebuilds the transcript with the SAME lead/fold rule as before: a silent
+ * section's verbatim text folds into the previous segment (or leads the first),
+ * so `transcript.map(s => s.raw).join('') === perSection.map(s => s.text).join('')`.
+ */
+export function reassembleSections(
+  perSection: SectionAudio[],
+  opts: { holdSeconds?: number[]; kbps?: number } = {},
+): BatchResult & { perSection: SectionAudio[] } {
+  const kbps = opts.kbps ?? DEFAULT_MP3_KBPS;
+  const sampleRate = perSection.find((s) => s.pcm.length)?.sampleRate ?? KOKORO_SAMPLE_RATE;
+  const toMs = (samples: number) => Math.round((samples / sampleRate) * 1000) / 1000;
+
+  const chunks: Int16Array[] = [];
+  const transcript: TranscriptSegment[] = [];
+  const spokenParts: string[] = [];
+  let totalSamples = 0;
+  let lead = ''; // silent text awaiting the next real segment
+  let batchIndex = 0;
+
+  for (let s = 0; s < perSection.length; s++) {
+    const sec = perSection[s];
     if (!sec.batches.length) {
-      const silentText = sec.slices.join('');
-      if (rawSegments.length) rawSegments[rawSegments.length - 1] += silentText;
-      else lead += silentText;
+      // Silent section — no audio; fold its raw so the partition stays exact.
+      if (transcript.length) transcript[transcript.length - 1].raw += sec.silentRaw;
+      else lead += sec.silentRaw;
       continue;
     }
-    const firstOfSection = rawSegments.length;
-    sec.batches.forEach((batch, j) => {
-      batches.push(batch);
-      rawSegments.push(sec.slices[j] ?? '');
-    });
+    const firstOfSection = transcript.length;
+    // The section's batches were concatenated into one PCM buffer at synth time,
+    // so push it once; the per-batch sample lengths recreate the segment times.
+    chunks.push(sec.pcm);
+    for (const b of sec.batches) {
+      const start = totalSamples;
+      totalSamples += b.samples;
+      transcript.push({ index: ++batchIndex, start: toMs(start), end: toMs(totalSamples), text: b.text, raw: b.raw });
+      spokenParts.push(b.text);
+    }
     if (lead) {
-      rawSegments[firstOfSection] = lead + rawSegments[firstOfSection];
+      transcript[firstOfSection].raw = lead + transcript[firstOfSection].raw;
       lead = '';
+    }
+    // Trailing silence for a "hold longer" edit: extends this section's window.
+    const holdSec = opts.holdSeconds?.[s] ?? 0;
+    if (holdSec > 0) {
+      const holdSamples = Math.round(holdSec * sampleRate);
+      chunks.push(new Int16Array(holdSamples));
+      totalSamples += holdSamples;
+      transcript[transcript.length - 1].end = toMs(totalSamples); // silence rides the last segment
     }
   }
 
-  return synthesizeBatchesToMp3(batches, rawSegments, provider, opts);
+  const mp3 = encodePcmChunks(chunks, sampleRate, kbps);
+  return {
+    mp3,
+    bytes: mp3.size,
+    durationSeconds: totalSamples / sampleRate,
+    batchCount: batchIndex,
+    voice: '',
+    spoken: spokenParts.join(' '),
+    transcript,
+    perSection,
+  };
+}
+
+/** Re-synthesise a SINGLE section to a {@link SectionAudio} — the edit path. Runs
+ *  the changed section's batches through TTS in isolation; the caller swaps it
+ *  into the retained set and calls {@link reassembleSections}. */
+export async function resynthesizeSection(
+  text: string,
+  provider: TtsProvider,
+  opts: BatchOptions = {},
+): Promise<SectionAudio> {
+  const mode: SplitMode = opts.mode ?? 'sentence';
+  const budget = mode === 'char' ? (opts.batchChars ?? DEFAULT_BATCH_CHARS) : (opts.batchTokens ?? DEFAULT_BATCH_TOKENS);
+  // Split (and later pad) exactly as the initial build did, so a re-voiced section
+  // batches and pauses identically to the ones around it — the caller passes the
+  // deck's captured sentencePauseMs through `opts`.
+  const pauseMs = clampSentencePauseMs(opts.sentencePauseMs);
+  const speech = splitSectionsForSpeech([text], mode, budget, { perSentence: pauseMs > 0 })[0] ?? { batches: [], slices: [] };
+  const governor = opts.governor ?? passthroughGovernor();
+  return synthSectionToPcm(text, speech, provider, opts, governor, {
+    base: 0,
+    total: speech.batches.length,
+    report: opts.onProgress ?? (() => {}),
+  });
 }

@@ -6,11 +6,17 @@ import {
   splitIntoBatches,
   splitIntoBatchesByTokens,
   splitIntoBatchesBySentences,
+  splitIntoSentenceUnits,
   splitSectionsForSpeech,
   alignRawSegments,
   estimateSpokenTokens,
+  clampSentencePauseMs,
+  endsSentence,
+  sentencePauseSamples,
   DEFAULT_BATCH_CHARS,
   DEFAULT_BATCH_TOKENS,
+  DEFAULT_SENTENCE_PAUSE_MS,
+  MAX_SENTENCE_PAUSE_MS,
   SAFE_SPOKEN_TOKENS,
   KOKORO_MAX_TOKENS,
 } from './ttsBatch';
@@ -523,7 +529,9 @@ describe('synthesizeSectionsToMp3 (the deck path — per-section batching)', () 
   });
 
   it('the transcript is exactly the per-section batches, laid end to end', async () => {
-    const res = await synthesizeSectionsToMp3(SECTIONS, fakeProvider());
+    // sentencePauseMs:0 → packed multi-sentence batching, matched by the packed
+    // oracle. (The per-sentence default is covered in the "sentence pause" block.)
+    const res = await synthesizeSectionsToMp3(SECTIONS, fakeProvider(), { sentencePauseMs: 0 });
     const expected = splitSectionsForSpeech(SECTIONS, 'sentence', DEFAULT_BATCH_TOKENS).flatMap((s) => s.batches);
     expect(res.batchCount).toBe(expected.length);
     expect(res.transcript).toHaveLength(expected.length);
@@ -584,11 +592,132 @@ describe('synthesizeSectionsToMp3 (the deck path — per-section batching)', () 
 
   it('matches synthesizeToMp3 on a single section (degenerate case)', async () => {
     const one = 'A single section with two short sentences. Here is the second.';
-    const sectioned = await synthesizeSectionsToMp3([one], fakeProvider());
+    // sentencePauseMs:0 so both paths pack sentences identically — the flat TTS
+    // tool never inserts pauses, so this comparison must disable them too.
+    const sectioned = await synthesizeSectionsToMp3([one], fakeProvider(), { sentencePauseMs: 0 });
     // One section, split on its own, equals splitting that lone string globally.
     const flat = await synthesizeToMp3(one, fakeProvider());
     expect(sectioned.batchCount).toBe(flat.batchCount);
     expect(sectioned.transcript.map((s) => s.raw).join('')).toBe(one);
+  });
+});
+
+// ── Sentence pause ───────────────────────────────────────────────────────────
+describe('sentence pause — pure helpers', () => {
+  it('clamps the pause to an integer millisecond count in [0, MAX]', () => {
+    expect(clampSentencePauseMs(undefined)).toBe(DEFAULT_SENTENCE_PAUSE_MS);
+    expect(clampSentencePauseMs(NaN)).toBe(DEFAULT_SENTENCE_PAUSE_MS);
+    expect(clampSentencePauseMs(Infinity)).toBe(DEFAULT_SENTENCE_PAUSE_MS);
+    expect(clampSentencePauseMs(-50)).toBe(0); // negatives → off
+    expect(clampSentencePauseMs(0)).toBe(0);
+    expect(clampSentencePauseMs(12.7)).toBe(13); // rounded
+    expect(clampSentencePauseMs(10 ** 9)).toBe(MAX_SENTENCE_PAUSE_MS); // capped
+  });
+
+  it('endsSentence is true only for a trailing period (a clause/word is not)', () => {
+    expect(endsSentence('A whole sentence.')).toBe(true);
+    expect(endsSentence('trailing space then dot.  ')).toBe(true);
+    expect(endsSentence('a mid clause,')).toBe(false); // escalated clause
+    expect(endsSentence('loneword')).toBe(false); // escalated word
+    expect(endsSentence('3.14')).toBe(false); // a decimal is not a sentence end
+    expect(endsSentence('')).toBe(false);
+  });
+
+  it('sentencePauseSamples converts ms→samples only for sentence-terminal batches', () => {
+    // 1ms @ 24 kHz = 24 samples; only when the batch ends a sentence and pause > 0.
+    expect(sentencePauseSamples('End here.', 1, KOKORO_SAMPLE_RATE)).toBe(24);
+    expect(sentencePauseSamples('End here.', 500, KOKORO_SAMPLE_RATE)).toBe(12000);
+    expect(sentencePauseSamples('End here.', 0, KOKORO_SAMPLE_RATE)).toBe(0); // off
+    expect(sentencePauseSamples('mid clause,', 500, KOKORO_SAMPLE_RATE)).toBe(0); // not a sentence end
+  });
+});
+
+describe('splitIntoSentenceUnits — one sentence per batch', () => {
+  it('returns empty for text that sanitises to nothing', () => {
+    expect(splitIntoSentenceUnits('🎉🚀')).toEqual([]);
+    expect(splitIntoSentenceUnits('   ')).toEqual([]);
+  });
+
+  it('never packs two sentences together, and each batch ends a sentence', () => {
+    const batches = splitIntoSentenceUnits('First point here. Second point here. Third and last.');
+    expect(batches).toHaveLength(3);
+    for (const b of batches) expect(endsSentence(b)).toBe(true);
+  });
+
+  it('does not false-split an abbreviation or a decimal (AST boundaries)', () => {
+    // "3.14" stays inside one sentence; the sentence boundary is the real '.'.
+    const batches = splitIntoSentenceUnits('Pi is 3.14 today. Yes it is.');
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toContain('3.14');
+  });
+
+  it('escalates an oversize sentence to clauses/words — only the LAST piece ends it', () => {
+    // Forced under a tiny token budget, a single sentence spills into several
+    // batches; every non-final piece must NOT read as a sentence end.
+    const long = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi.';
+    const batches = splitIntoSentenceUnits(long, 4);
+    expect(batches.length).toBeGreaterThan(1);
+    expect(endsSentence(batches[batches.length - 1])).toBe(true);
+    for (const b of batches.slice(0, -1)) expect(endsSentence(b)).toBe(false);
+    for (const b of batches) expect(estimateSpokenTokens(b)).toBeLessThanOrEqual(SAFE_SPOKEN_TOKENS);
+  });
+
+  it('is lossless: alignRawSegments over the units tiles the original text', () => {
+    const text = 'First point about the system. Second point, with a clause, follows. Third and last.';
+    const batches = splitIntoSentenceUnits(text);
+    expect(alignRawSegments(text, batches).join('')).toBe(text);
+  });
+});
+
+describe('synthesizeSectionsToMp3 — sentence pause', () => {
+  // fakeProvider emits a FIXED slice per call, so a per-sentence batch is always
+  // 0.1s of audio and the pause arithmetic below is exact.
+  const SIMPLE = ['Alpha one. Alpha two.', 'Bravo one only.'];
+
+  it('inserts exactly `pauseMs` of silence after each sentence, gapless + lossless', async () => {
+    const pauseMs = 500;
+    const res = await synthesizeSectionsToMp3(SIMPLE, fakeProvider(0.1), { sentencePauseMs: pauseMs });
+    // Per-sentence: 3 sentences → 3 segments, each audio(0.1) + pause(0.5) = 0.6s.
+    expect(res.transcript).toHaveLength(3);
+    for (const seg of res.transcript) expect(seg.end - seg.start).toBeCloseTo(0.6, 3);
+    expect(res.durationSeconds).toBeCloseTo(3 * 0.6, 3);
+    // Gapless + the raw partition is untouched by silence (silence carries no text).
+    expect(res.transcript[0].start).toBe(0);
+    for (let i = 1; i < res.transcript.length; i++) expect(res.transcript[i].start).toBe(res.transcript[i - 1].end);
+    expect(res.transcript.map((s) => s.raw).join('')).toBe(SIMPLE.join(''));
+  });
+
+  it('the 1000ms default pause is applied when none is passed (1s per sentence)', async () => {
+    const res = await synthesizeSectionsToMp3(SIMPLE, fakeProvider(0.1)); // default 1000ms
+    for (const seg of res.transcript) expect(seg.end - seg.start).toBeCloseTo(0.1 + 1, 3);
+  });
+
+  it('pause 0 inserts no silence AND restores multi-sentence packing', async () => {
+    const off = await synthesizeSectionsToMp3(SIMPLE, fakeProvider(0.1), { sentencePauseMs: 0 });
+    // Alpha's two sentences pack into ONE batch → 2 batches total, each pure audio.
+    expect(off.transcript).toHaveLength(2);
+    for (const seg of off.transcript) expect(seg.end - seg.start).toBeCloseTo(0.1, 3);
+  });
+
+  it('only the sentence-terminal piece of an oversize sentence gets the pause', async () => {
+    // One long sentence forced to escalate (tiny budget) → many word batches, but
+    // exactly one of them ends the sentence, so exactly one carries the silence.
+    const long = ['one two three four five six seven eight nine ten eleven twelve.'];
+    const res = await synthesizeSectionsToMp3(long, fakeProvider(0.1), { sentencePauseMs: 500, batchTokens: 4 });
+    const paused = res.transcript.filter((s) => Math.abs(s.end - s.start - 0.6) < 1e-3);
+    const plain = res.transcript.filter((s) => Math.abs(s.end - s.start - 0.1) < 1e-3);
+    expect(paused).toHaveLength(1);
+    expect(plain.length).toBe(res.transcript.length - 1);
+  });
+
+  it('a re-synthesised section carries the same pause (edit path parity)', async () => {
+    const one = await resynthesizeSection('## X\n\nSentence one. Sentence two.', fakeProvider(0.1), {
+      mode: 'sentence',
+      sentencePauseMs: 500,
+    });
+    // Two sentences, each 0.1s audio + 0.5s pause.
+    expect(one.batches).toHaveLength(2);
+    for (const b of one.batches) expect(b.samples).toBe(Math.round(0.6 * KOKORO_SAMPLE_RATE));
   });
 });
 
@@ -636,5 +765,76 @@ describe('synthesizeToMp3 — thermal governor', () => {
     const first = g.snapshot().unitsDone;
     await synthesizeToMp3(manyBatches, fakeProvider(), { mode: 'sentence', batchTokens: 8, governor: g });
     expect(g.snapshot().unitsDone).toBeGreaterThan(first); // count carried over
+  });
+});
+
+// ── Phase 1: per-section audio + targeted reassembly (narration editor core) ──
+import { reassembleSections, resynthesizeSection } from './ttsBatch';
+
+describe('per-section audio + reassembleSections', () => {
+  const sections = ['## A\n\nAlpha one. Alpha two.', '## B\n\nBeta one.', '## C\n\nGamma one. Gamma two. Gamma three.'];
+
+  it('the build IS a reassemble — reassembling its perSection reproduces it exactly', async () => {
+    const built = await synthesizeSectionsToMp3(sections, fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    expect(built.perSection).toHaveLength(3);
+    const again = reassembleSections(built.perSection, {});
+    // Same timeline, same partition, same bytes.
+    expect(again.transcript).toEqual(built.transcript);
+    expect(again.durationSeconds).toBe(built.durationSeconds);
+    expect(again.bytes).toBe(built.bytes);
+  });
+
+  it('keeps the raw-partition exact: transcript raw join === sections text join', async () => {
+    const built = await synthesizeSectionsToMp3(sections, fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    expect(built.transcript.map((s) => s.raw).join('')).toBe(built.perSection.map((s) => s.text).join(''));
+  });
+
+  it('editing ONE section shifts only later segments by the duration delta', async () => {
+    const built = await synthesizeSectionsToMp3(sections, fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    const per = [...built.perSection];
+    // Replace section B (index 1) with a longer script → more batches → longer audio.
+    const edited = await resynthesizeSection('## B\n\nBeta one. Beta two. Beta three. Beta four.', fakeProvider(), {
+      mode: 'sentence',
+      batchTokens: 20,
+    });
+    per[1] = edited;
+    const out = reassembleSections(per, {});
+
+    // Section A's first segment is untouched (earlier than the edit).
+    expect(out.transcript[0].start).toBe(built.transcript[0].start);
+    expect(out.transcript[0].end).toBe(built.transcript[0].end);
+    // The deck got longer by exactly the section-B duration delta.
+    const oldBDur = built.perSection[1].pcm.length / built.perSection[1].sampleRate;
+    const newBDur = edited.pcm.length / edited.sampleRate;
+    expect(out.durationSeconds).toBeCloseTo(built.durationSeconds - oldBDur + newBDur, 4);
+    // Partition still exact against the EDITED sections.
+    expect(out.transcript.map((s) => s.raw).join('')).toBe(per.map((s) => s.text).join(''));
+    // Section C's text still narrated after the edit (later, shifted, not lost).
+    expect(out.transcript.some((s) => s.raw.includes('Gamma'))).toBe(true);
+  });
+
+  it('hold silence extends the deck and the held section, without breaking the partition', async () => {
+    const built = await synthesizeSectionsToMp3(sections, fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    const held = reassembleSections(built.perSection, { holdSeconds: [0, 3, 0] }); // +3s after section B
+    expect(held.durationSeconds).toBeCloseTo(built.durationSeconds + 3, 3);
+    // Raw partition is unchanged by silence (silence carries no text).
+    expect(held.transcript.map((s) => s.raw).join('')).toBe(built.transcript.map((s) => s.raw).join(''));
+    // Total segment count unchanged (silence is not a segment).
+    expect(held.transcript.length).toBe(built.transcript.length);
+  });
+
+  it('resynthesizeSection returns an isolated section timed from zero', async () => {
+    const one = await resynthesizeSection('## X\n\nOne sentence here.', fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    expect(one.batches.length).toBeGreaterThan(0);
+    expect(one.pcm.length).toBeGreaterThan(0);
+    // Its raw slices tile its own text.
+    expect(one.batches.map((b) => b.raw).join('')).toBe(one.text);
+  });
+
+  it('folds a silent section into a neighbour so the partition still tiles', async () => {
+    // A rule-only section between two spoken ones: no audio, text must survive.
+    const withSilent = ['## A\n\nAlpha.', '\n\n---\n\n', '## C\n\nGamma.'];
+    const built = await synthesizeSectionsToMp3(withSilent, fakeProvider(), { mode: 'sentence', batchTokens: 20 });
+    expect(built.transcript.map((s) => s.raw).join('')).toBe(withSilent.join(''));
   });
 });

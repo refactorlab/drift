@@ -256,6 +256,19 @@ describe('renderFrame — theming', () => {
     expect(painted).not.toContain('ACME');
   });
 
+  it('scales the image logo by logoScale', () => {
+    const logo = { width: 120, height: 40 } as HTMLImageElement; // aspect 3:1
+    const draw = (scale: number) => {
+      const { ctx, calls } = fakeContext();
+      renderFrame(ctx, [slide()], 1, assets({ theme: { ...DEFAULT_THEME, logoScale: scale }, logo }));
+      const call = calls.find((c) => c.method === 'drawImage')!;
+      // drawImage(img, x, y, w, h)
+      return { w: call.args[3] as number, h: call.args[4] as number };
+    };
+    expect(draw(1)).toMatchObject({ h: 48, w: 144 });
+    expect(draw(2)).toMatchObject({ h: 96, w: 288 });
+  });
+
   it('draws the timecode ribbon only when enabled', () => {
     const off = fakeContext();
     renderFrame(off.ctx, [slide()], 1, assets());

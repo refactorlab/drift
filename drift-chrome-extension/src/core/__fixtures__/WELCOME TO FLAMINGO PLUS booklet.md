@@ -522,8 +522,8 @@ Requirements:
 
 * Documentation completed  
 * Systems setup completed  
-* 112.Store tour completed  
-* 113.Shadow shifts completed
+* .Store tour completed  
+* .Shadow shifts completed
 
 **Milestone 2 — Floor Ready**  
 Requirements:
@@ -596,7 +596,7 @@ The Flamingo Plus expectation is simple: **If you don't know, ask. If you're uns
 * Learn from feedback  
 * .Practice product knowledge daily  
 * Support coworkers  
-* 130.Stay curious
+* .Stay curious
 
 Nobody is expected to be perfect. The goal is progress. Small improvements every day lead to long-term success.
 
@@ -788,9 +788,11 @@ Look for:
 
 Look for:
 
-198. 198.Number of pieces  
-199. 199.Total THC  
-200. 200.THC per serving
+Number of pieces
+
+Total THC
+
+THC per serving
 
 **Step 3 — Understand THC Content**
 
@@ -883,20 +885,20 @@ Before making a recommendation:
 **4.7 Flower Recommendation Framework**  
 Ask:
 
-* 204.Have you used cannabis before?  
-* 205.What products do you usually enjoy?  
-* 206.What flavors do you prefer?  
-* 207.What potency are you looking for?  
-* 208.What is your budget?
+* Have you used cannabis before?  
+* What products do you usually enjoy?  
+* What flavors do you prefer?  
+* .What potency are you looking for?  
+* What is your budget?
 
 Then recommend based on:
 
-* 209.Experience level  
-* 210.Flavor preferences  
-* 211.Budget  
-* 212.Terpenes  
-* 213.Freshness  
-* 214.Potency
+* .Experience level  
+* Flavor preferences  
+* .Budget  
+* .Terpenes  
+* .Freshness  
+* Potency
 
 **4.8 Pre-Roll Fundamentals** Pre-rolls are ready-to-use cannabis products containing pre-ground flower.
 
@@ -1319,15 +1321,19 @@ Employees should be able to recommend appropriate chargers based on the customer
 Employees should understand the difference between:  
 **Pod-Based Systems**
 
-345. Simpler  
-346. Easier maintenance  
-347. Beginner friendly
+Simpler
+
+Easier maintenance
+
+Beginner friendly
 
 **Coil-Based Systems**
 
-348. Replaceable coils  
-349. Greater customization  
-350. More advanced performance
+Replaceable coils
+
+Greater customization
+
+More advanced performance
 
 **Popular Tanks**
 
@@ -1779,9 +1785,11 @@ Never:
 Not every customer wants premium products.  
 Many customers prioritize:
 
-437. Value  
-438. Affordability  
-439. Consistency
+Value
+
+Affordability
+
+Consistency
 
 **Professional Standard**  
 Never judge a customer based on budget.  
@@ -1956,11 +1964,15 @@ By the end of this section, employees should understand:
 Strong communication is essential to the success of every Flamingo Plus team member.  
 Great communication helps:
 
-473. Prevent mistakes  
-474. Improve customer experiences  
-475. .Strengthen teamwork  
-476. Resolve problems faster  
-477. Create a positive workplace culture
+Prevent mistakes
+
+Improve customer experiences
+
+.Strengthen teamwork
+
+Resolve problems faster
+
+Create a positive workplace culture
 
 Every employee is responsible for contributing to a professional, respectful, and solution-focused environment.
 
@@ -2182,16 +2194,16 @@ Management should not be the first step for routine communication concerns.
 Certain situations require documentation.  
 Examples:
 
-* 540.Workplace safety concerns  
+* Workplace safety concerns  
 * Security incidents  
 * Customer altercations  
-* .Property damage  
+* Property damage  
 * Significant operational issues
 
 **Incident Reports Should Include**
 
 * Facts  
-* .Date and time  
+* Date and time  
 * Individuals involved  
 * .Actions taken
 
@@ -2245,14 +2257,14 @@ Avoid discussing:
 **Body Commentary**
 
 * Weight  
-* .Physical appearance  
+* Physical appearance  
 * Body shaming  
 * Objectifying comments
 
 **Drug & Intoxication Stories**
 
 * Hard drug stories  
-* .Drug abuse stories  
+* Drug abuse stories  
 * Intoxication stories  
 * Drunken behavior stories
 
@@ -2427,7 +2439,7 @@ Employees must demonstrate competence in:
 
 * Count cash  
 * Verify totals  
-* .Reconcile transactions  
+* Reconcile transactions  
 * Document discrepancies
 
 **8.15 Cash Handling Standards**  
@@ -2470,10 +2482,10 @@ Example: "There's five, ten, fifteen and twenty dollars back."
 **8.18 Returns, Exchanges & Warranty Transactions**  
 **Review Requirements**
 
-* 627.Proof of purchase  
-* 628.Product condition  
-* 629.Warranty eligibility  
-* 630.Management approval if required
+* Proof of purchase  
+* Product condition  
+* Warranty eligibility  
+* Management approval if required
 
 **Employee Standard**  
 Never promise an outcome before verification.
@@ -2603,17 +2615,27 @@ A transaction is not complete when the customer pays. A transaction is complete 
 **Section 8 Summary**  
 By the end of this section, employees should understand:
 
-650. Transaction management fundamentals  
-651. POS operations  
-652. Customer accounts  
-653. Loyalty and gift cards  
-654. Discounts  
-655. Cash handling  
-656. Inventory procedures  
-657. Transfers  
-658. Troubleshooting  
-659. Manual transactions  
-660. Verification standards
+Transaction management fundamentals
+
+POS operations
+
+Customer accounts
+
+Loyalty and gift cards
+
+Discounts
+
+Cash handling
+
+Inventory procedures
+
+Transfers
+
+Troubleshooting
+
+Manual transactions
+
+Verification standards
 
 **A great transaction is not the fastest transaction. It is the most accurate transaction.**
 
@@ -2624,11 +2646,15 @@ By the end of this section, employees should understand:
 Opening and closing procedures are essential to maintaining a professional, organized, and successful retail environment.  
 These procedures help ensure:
 
-661. .Store readiness  
-662. 66Customer satisfaction  
-663. 663.Inventory accuracy  
-664. Operational consistency  
-665. Team accountability
+Store readiness
+
+Customer satisfaction
+
+Inventory accuracy
+
+Operational consistency
+
+Team accountability
 
 Whether you are opening the store or preparing it for the next business day, every detail matters.  
 **Customers should walk into the same professional experience every day, regardless of who opened or closed the store.**
@@ -2656,7 +2682,7 @@ Customers should never feel like the store is still "getting ready."
 
 **Interior**  
 ☐ Turn on lights  
-☐ Verify music and audio levels, music must be appropriate and at a volume level that dosnt affect customer conversations.   
+☐ Verify music and audio levels, music must be appropriate and at a volume level that doesn't affect customer conversations.   
 ☐ Check store temperature  
 ☐ Ensure sales floor is clean  
 ☐ Ensure displays are organized  
@@ -2774,7 +2800,7 @@ Employees should regularly review:
 Follow appropriate stock rotation practices.  
 Generally:
 
-32. Older inventory should be sold before newer inventory whenever practical.
+Older inventory should be sold before newer inventory whenever practical.
 
 **9.9 Shift Notes & Communication**  
 Shift notes support operational continuity.  
@@ -2849,11 +2875,15 @@ Operational excellence is built through consistency.
 Small details create big results.  
 Examples:
 
-43. Organized shelves  
-44. Accurate inventory  
-45. Clear communication  
-46. Proper shift notes  
-47. Clean work areas
+Organized shelves
+
+Accurate inventory
+
+Clear communication
+
+Proper shift notes
+
+Clean work areas
 
 Employees who consistently execute the basics create exceptional stores.  
 **9.14 Opening & Closing Mistakes to Avoid**  
@@ -2881,14 +2911,21 @@ Customers should experience:
 **Section 9 Summary**  
 By the end of this section, employees should understand:
 
-36. Opening procedures  
-37. Closing procedures  
-38. Daily maintenance expectations  
-39. Store presentation standards  
-40. Inventory awareness  
-41. Shift communication  
-42. Cleaning responsibilities  
-43. Operational excellence
+Opening procedures
+
+Closing procedures
+
+Daily maintenance expectations
+
+Store presentation standards
+
+Inventory awareness
+
+Shift communication
+
+Cleaning responsibilities
+
+Operational excellence
 
 **Great stores are not built through occasional effort. Great stores are built through consistent execution of the small details every single day.**
 
@@ -2907,21 +2944,28 @@ A customer wishes to enter, browse, or purchase cannabis products but cannot pro
 
 **Professional Response**
 
-44. Remain respectful.  
-45. Explain requirements clearly.  
-46. Do not argue.  
-47. Do not make exceptions.
+Remain respectful.
+
+Explain requirements clearly.
+
+Do not argue.
+
+Do not make exceptions.
 
 **Suggested Response**  
 "I'm sorry, but I cannot proceed without valid government-issued identification. We'd be happy to assist you when you return with your ID."  
 **10.2 Customer Becomes Angry About Refused Service**  
 **Response Steps**
 
-33. Stay calm.  
-34. Listen without interruption.  
-35. Explain the reason for refusal.  
-36. Do not argue.  
-37. Escalate if required.
+Stay calm.
+
+Listen without interruption.
+
+Explain the reason for refusal.
+
+Do not argue.
+
+Escalate if required.
 
 **Suggested Response**  
 "I understand this is frustrating. Unfortunately, I'm required to follow company procedures. Let me get a manager to assist further."
@@ -2929,10 +2973,13 @@ A customer wishes to enter, browse, or purchase cannabis products but cannot pro
 **10.3 Customer Requests Medical Advice**  
 **Response**
 
-685. 685.Provide product information only.  
-686. .Discuss cannabinoids and terpene profiles.  
-687. .Never provide medical advice.  
-688. Never make medical claims.
+Provide product information only.
+
+Discuss cannabinoids and terpene profiles.
+
+Never provide medical advice.
+
+Never make medical claims.
 
 **Suggested Response** "I can explain the product and cannabinoid information, but I can't provide medical advice."
 
@@ -3056,10 +3103,10 @@ Store internet service is unavailable.
 * Verify power.  
 * Check connections.  
 * Test another product.  
-* .Restart scanner if applicable.  
+* Restart scanner if applicable.  
 * Restart POS station if needed.  
 * Use manual lookup.  
-* .Notify management if unresolved.
+* Notify management if unresolved.
 
 **Customer Response**  
 "Our scanner is temporarily experiencing an issue. Thank you for your patience while I look up the product manually."
@@ -3074,7 +3121,7 @@ Store internet service is unavailable.
 * Restart application if instructed.  
 * Verify internet connectivity.  
 * Notify management.  
-* .Follow outage procedures.
+* Follow outage procedures.
 
 **Standard Customer Response :** "Our point-of-sale system is currently experiencing a technical issue. We're working to resolve it as quickly as possible. Thank you for your patience."
 
@@ -3187,14 +3234,14 @@ Mistakes happen. Hiding mistakes is unacceptable.
 **Never**
 
 * Add personal money.  
-* .Remove money.  
-* .Attempt to balance a drawer yourself.
+* Remove money.  
+* Attempt to balance a drawer yourself.
 
 **10.22 Suspected Shoplifting**  
 **Response**
 
-* .Observe and document.  
-* .Notify management.  
+* Observe and document.  
+* Notify management.  
 * Do not accuse.  
 * Do not pursue.  
 * Prioritize safety.
@@ -3203,10 +3250,10 @@ Mistakes happen. Hiding mistakes is unacceptable.
 **Warning Signs**
 
 * Urgent instructions  
-* .Requests for money  
-* .Gift card requests  
+* Requests for money  
+* Gift card requests  
 * Password requests  
-* .Requests to bypass procedures
+* Requests to bypass procedures
 
 **Response**
 
@@ -3233,17 +3280,17 @@ Mistakes happen. Hiding mistakes is unacceptable.
 **10.26 Medical Emergency**  
 **Response**
 
-* .Call 911 immediately.  
-* .Notify management.  
+* Call 911 immediately.  
+* Notify management.  
 * Clear surrounding area.  
 * Follow emergency procedures.  
-* .Complete incident reporting.
+* Complete incident reporting.
 
 **10.27 Conflict With Coworkers**  
 **Response**
 
-* .Address concerns respectfully.  
-* .Speak directly to the individual involved.  
+* Address concerns respectfully.  
+* Speak directly to the individual involved.  
 * Focus on facts and solutions.  
 * Involve management only when necessary.
 
@@ -3252,10 +3299,10 @@ Mistakes happen. Hiding mistakes is unacceptable.
 Nobody is expected to know everything immediately.  
 Focus on:
 
-* .Customer service  
+* Customer service  
 * Product knowledge  
 * POS operations  
-* .Daily routines  
+* Daily routines  
 * Continuous learning
 
 **Flamingo Plus Mindset**  
@@ -3265,10 +3312,10 @@ Focus on:
 
 * Customer safety may be affected.  
 * Employee safety may be affected.  
-* .Compliance is uncertain.  
+* Compliance is uncertain.  
 * Cash or inventory is impacted.  
 * The issue exceeds your authority.  
-* .You are unsure what to do next.
+* You are unsure what to do next.
 
 **10.30 Customer Service Recovery & Professional Apologies**
 
@@ -3346,7 +3393,7 @@ Common performance indicators may include:
 **Operations**
 
 * Transaction accuracy  
-* .Inventory accuracy  
+* Inventory accuracy  
 * Task completion  
 * Documentation quality
 
@@ -3355,7 +3402,7 @@ Common performance indicators may include:
 * Reliability  
 * Communication  
 * Cooperation  
-* .Leadership behaviors
+* Leadership behaviors
 
 **11.4 Performance Reviews**  
 Performance reviews provide opportunities for:
@@ -3414,16 +3461,16 @@ Flamingo Plus uses milestones to track development.
 Requirements:
 
 * Documentation completed  
-* .Store orientation completed  
-* .Shadow shifts completed  
-* .Systems access completed
+* Store orientation completed  
+* Shadow shifts completed  
+* Systems access completed
 
 **Milestone 2 — Floor Ready**  
 Requirements:
 
-* .Customer interactions  
-* .Product recommendations  
-* .Basic POS operation  
+* Customer interactions  
+* Product recommendations  
+* Basic POS operation  
 * Cash handling competency
 
 **Milestone 3 — Product Knowledge Level 1**  
@@ -3431,14 +3478,14 @@ Requirements:
 
 * Flower  
 * Pre-rolls  
-* 830.Edibles  
-* .Cartridges  
+* Edibles  
+* Cartridges  
 * Basic vape knowledge
 
 **Milestone 4 — Product Knowledge Level 2**  
 Requirements:
 
-* .Advanced recommendations  
+* Advanced recommendations  
 * Terpene education  
 * Concentrates  
 * Advanced vape knowledge  

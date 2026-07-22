@@ -21,7 +21,7 @@
 // Apply; Cancel discards. That is what makes it safe to explore — you can try
 // all six templates on the real slide and back out.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   SLIDE_LAYOUTS,
   TRANSITIONS,
@@ -39,11 +39,21 @@ import {
   DEFAULT_SPRING,
   REVEAL_MODES,
   REVEAL_LABELS,
+  LOGO_ANCHOR_GRID,
   type DeckTheme,
   type LogoPosition,
+  type RevealMode,
+  type SpringConfig,
 } from '../../core/slideTheme';
 import { AUTO_TRANSITION, type TransitionSetting } from '../../core/slideTransitions';
-import type { TimedSlide } from '../../core/slideRender';
+import {
+  logoBox,
+  LOGO_BASE_IMAGE_H,
+  LOGO_BASE_TEXT_PX,
+  STAGE_WIDTH,
+  STAGE_HEIGHT,
+  type TimedSlide,
+} from '../../core/slideRender';
 import { validateBackgroundImage, type BackgroundVerdict } from '../../core/slideBackground';
 import { COLOR_EFFECTS } from '../../core/slideColorFx';
 import {
@@ -53,21 +63,213 @@ import {
 } from '../../core/slideStyles';
 import { SlideThumb } from './SlideThumb';
 import { StylePicker } from './StylePicker';
-import { Tabs } from '../../ui/controls';
+import { RawTextSplitter } from './RawTextSplitter';
+import type { HighlightSpan } from '../../core/slideSplit';
+import { useDecodedImage } from './useRenderAssets';
+import { Tabs, useSlidingPill } from '../../ui/controls';
+import {
+  SparkleIcon,
+  LayoutIcon,
+  ContrastIcon,
+  MotionIcon,
+  ImageIcon,
+  CloseIcon,
+  CheckIcon,
+  WarningIcon,
+  XCircleIcon,
+  PencilIcon,
+  PlusIcon,
+  VolumeIcon,
+} from '../../ui/icons';
+import { MAX_BULLETS } from '../../core/presentation';
 
 type Scope = 'deck' | 'slide';
-type Tab = 'style' | 'templates' | 'colors' | 'motion' | 'brand';
+type Tab = 'content' | 'audio' | 'style' | 'templates' | 'colors' | 'motion' | 'brand';
 
-// Ordered widest-decision-first: art direction, then arrangement, then the
-// fine-tuning that only makes sense once those two are settled. Picking a style
-// re-seeds the palette, so putting Colours before it would mean watching your
-// own edits get overwritten.
-const TABS: { id: Tab; label: string; icon: string }[] = [
-  { id: 'style', label: 'Style', icon: '✦' },
-  { id: 'templates', label: 'Layout', icon: '▦' },
-  { id: 'colors', label: 'Colours', icon: '◐' },
-  { id: 'motion', label: 'Motion', icon: '⟳' },
-  { id: 'brand', label: 'Branding', icon: '◈' },
+// ── Logo placement helpers ────────────────────────────────────────────────────
+// The preview canvas is a 280px-wide render of the 1280×720 stage. The drag
+// overlay lives on top of it, so it works in the same normalised stage space
+// and only scales to CSS pixels via percentages — see .pv-logo-overlay.
+const LOGO_PREVIEW_W = 280;
+const LOGO_PREVIEW_H = Math.round((LOGO_PREVIEW_W * STAGE_HEIGHT) / STAGE_WIDTH);
+const LOGO_SCALE_MIN = 0.5;
+const LOGO_SCALE_MAX = 3;
+
+/** Human labels for the eight named anchors (the `null` centre cell is Custom,
+ *  handled inline). */
+const LOGO_ANCHOR_LABELS: Record<Exclude<LogoPosition, 'custom'>, string> = {
+  'top-left': 'Top left',
+  'top-center': 'Top centre',
+  'top-right': 'Top right',
+  'center-left': 'Centre left',
+  'center-right': 'Centre right',
+  'bottom-left': 'Bottom left',
+  'bottom-center': 'Bottom centre',
+  'bottom-right': 'Bottom right',
+};
+
+/** One shared 2-D context for measuring text-logo width, so the grab box lines
+ *  up with what the renderer will paint. Lazily created; null in a DOM-less
+ *  test environment, in which case the overlay simply doesn't draw. */
+let _logoMeasureCtx: CanvasRenderingContext2D | null | undefined;
+function logoMeasureCtx(): CanvasRenderingContext2D | null {
+  if (_logoMeasureCtx === undefined) {
+    _logoMeasureCtx = document.createElement('canvas').getContext('2d');
+  }
+  return _logoMeasureCtx;
+}
+
+/** Natural (already scaled) width/height of the logo on the 1280×720 stage, or
+ *  null when there is nothing to place. Mirrors drawLogo's sizing so the overlay
+ *  and the export agree. */
+function measureLogoNatural(theme: DeckTheme, logo: HTMLImageElement | null): { w: number; h: number } | null {
+  const scale = theme.logoScale ?? 1;
+  if (logo && logo.width && logo.height) {
+    const h = LOGO_BASE_IMAGE_H * scale;
+    return { w: (logo.width / logo.height) * h, h };
+  }
+  if (theme.logoText) {
+    const fontPx = LOGO_BASE_TEXT_PX * scale;
+    const ctx = logoMeasureCtx();
+    if (!ctx) return null;
+    ctx.font = `${fontPx}px ${theme.fontStack}`;
+    return { w: ctx.measureText(theme.logoText).width, h: fontPx };
+  }
+  return null;
+}
+
+/**
+ * A draggable + resizable square over the preview showing where the logo lands.
+ * Dragging the box switches the deck to `'custom'` placement and writes a
+ * normalised centre; dragging the corner handle changes {@link DeckTheme.logoScale}
+ * (independent of position). Pointer maths run through the overlay's own bounding
+ * rect, so it stays correct at any modal width.
+ */
+function LogoDragOverlay({
+  theme,
+  setTheme,
+  logo,
+}: {
+  theme: DeckTheme;
+  setTheme: (fn: (t: DeckTheme) => DeckTheme) => void;
+  logo: HTMLImageElement | null;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Captured at pointer-down so a move/resize gesture is self-referential.
+  const gesture = useRef<
+    | { mode: 'move'; offX: number; offY: number }
+    | { mode: 'resize'; cx: number; cy: number; widthAt1: number }
+    | null
+  >(null);
+
+  const natural = measureLogoNatural(theme, logo);
+  const box = natural ? logoBox(theme, natural.w, natural.h) : null;
+
+  // Pointer position in stage (1280×720) coordinates.
+  const toStage = (e: { clientX: number; clientY: number }) => {
+    const rect = ref.current!.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * STAGE_WIDTH,
+      y: ((e.clientY - rect.top) / rect.height) * STAGE_HEIGHT,
+    };
+  };
+
+  const onMove = (e: ReactPointerEvent) => {
+    const g = gesture.current;
+    if (!g || !natural) return;
+    const p = toStage(e);
+    if (g.mode === 'move') {
+      setTheme((t) => ({
+        ...t,
+        logoPosition: 'custom',
+        logoCustom: {
+          x: Math.min(1, Math.max(0, (p.x - g.offX) / STAGE_WIDTH)),
+          y: Math.min(1, Math.max(0, (p.y - g.offY) / STAGE_HEIGHT)),
+        },
+      }));
+    } else {
+      // Resize symmetrically from the box centre captured at down.
+      const halfW = Math.abs(p.x - g.cx);
+      const scale = Math.min(
+        LOGO_SCALE_MAX,
+        Math.max(LOGO_SCALE_MIN, (halfW * 2) / g.widthAt1),
+      );
+      setTheme((t) => ({ ...t, logoScale: Math.round(scale * 100) / 100 }));
+    }
+  };
+
+  const end = (e: ReactPointerEvent) => {
+    gesture.current = null;
+    ref.current?.releasePointerCapture(e.pointerId);
+  };
+
+  if (!box || !natural) return null;
+  const scale = theme.logoScale ?? 1;
+  const pct = (v: number, span: number) => `${(v / span) * 100}%`;
+
+  return (
+    <div
+      ref={ref}
+      className="pv-logo-overlay"
+      style={{ width: LOGO_PREVIEW_W, height: LOGO_PREVIEW_H }}
+      onPointerMove={onMove}
+      onPointerUp={end}
+      onPointerCancel={end}
+    >
+      <div
+        className="pv-logo-grab"
+        style={{
+          left: pct(box.x, STAGE_WIDTH),
+          top: pct(box.y, STAGE_HEIGHT),
+          width: pct(box.w, STAGE_WIDTH),
+          height: pct(box.h, STAGE_HEIGHT),
+        }}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          ref.current?.setPointerCapture(e.pointerId);
+          const p = toStage(e);
+          gesture.current = { mode: 'move', offX: p.x - (box.x + box.w / 2), offY: p.y - (box.y + box.h / 2) };
+        }}
+      >
+        <span
+          className="pv-logo-handle"
+          role="slider"
+          aria-label="Resize logo"
+          aria-valuenow={Math.round(scale * 100)}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            ref.current?.setPointerCapture(e.pointerId);
+            gesture.current = {
+              mode: 'resize',
+              cx: box.x + box.w / 2,
+              cy: box.y + box.h / 2,
+              widthAt1: natural.w / scale,
+            };
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** The on-screen text a Content edit can change (title/headline/bullets). Passed
+ *  back through onApply so the parent patches the slide alongside the theme. */
+export type SlideContentPatch = Pick<TimedSlide, 'title' | 'headline' | 'bullets'>;
+
+// Content first — the words are what the slide IS; the rest is how they look.
+// After that, widest-decision-first: art direction, then arrangement, then the
+// fine-tuning that only makes sense once those two are settled.
+const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
+  { id: 'content', label: 'Content', icon: <PencilIcon size={14} /> },
+  { id: 'audio', label: 'Audio', icon: <VolumeIcon size={14} /> },
+  { id: 'style', label: 'Style', icon: <SparkleIcon size={14} /> },
+  { id: 'templates', label: 'Layout', icon: <LayoutIcon size={14} /> },
+  { id: 'colors', label: 'Colours', icon: <ContrastIcon size={14} /> },
+  { id: 'motion', label: 'Motion', icon: <MotionIcon size={14} /> },
+  // "Media" not "Branding": this tab is where the logo AND the background image
+  // live, so it reads as what you edit here, not as a marketing concept.
+  { id: 'brand', label: 'Media', icon: <ImageIcon size={14} /> },
 ];
 
 export interface DesignStudioProps {
@@ -75,18 +277,64 @@ export interface DesignStudioProps {
   theme: DeckTheme;
   icons: Map<string, HTMLImageElement>;
   logo: HTMLImageElement | null;
-  onApply: (theme: DeckTheme, overrides: SlideOverrides) => void;
+  onApply: (theme: DeckTheme, overrides: SlideOverrides, content?: SlideContentPatch) => void;
   onClose: () => void;
+  /** Jump to the Narration tab (spoken script + TTS re-voice + realign). The
+   *  bridge from editing on-screen text to editing what's SPOKEN. Used only as a
+   *  fallback when {@link narrationPanel} isn't supplied. */
+  onEditNarration?: () => void;
+  /** The spoken-narration (audio) editor, rendered INSIDE this modal as the Audio
+   *  tab — so one editor covers content + audio + design. Passed as a node (not
+   *  wired here) so this modal stays decoupled from the narration pipeline: the
+   *  parent owns the TTS re-voice + realign. Omit to hide the Audio tab. */
+  narrationPanel?: ReactNode;
+  /** Split this slide into itself + one child per highlighted span of its raw
+   *  source text (a structural change — the parent applies it and closes the
+   *  editor). Omit to hide the splitter. */
+  onSplit?: (spans: HighlightSpan[]) => void;
 }
 
-export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: DesignStudioProps) {
-  const [scope, setScope] = useState<Scope>('deck');
-  const [tab, setTab] = useState<Tab>('style');
+export function DesignStudio({
+  slide,
+  theme,
+  icons,
+  logo,
+  onApply,
+  onClose,
+  onEditNarration,
+  narrationPanel,
+  onSplit,
+}: DesignStudioProps) {
+  // Default to THIS slide's scope: the editor is opened from "Edit slide" on a
+  // specific slide, so the expected first move is to change that slide, not the
+  // whole deck. Whole-deck edits (Style, palette, Motion, Media) are one toggle
+  // away — and those tabs say so when you land on them at slide scope.
+  const [scope, setScope] = useState<Scope>('slide');
+  const [tab, setTab] = useState<Tab>('content');
   const [draftTheme, setDraftTheme] = useState<DeckTheme>(theme);
+  // Decode the DRAFT logo locally: the whole modal previews the draft, so the
+  // decoded bitmap must follow the draft's data URI, not the committed one the
+  // parent decoded. Until the (async) decode of an unchanged logo lands, fall
+  // back to the parent's already-decoded bitmap so the logo never flashes out
+  // when the modal opens.
+  const decodedDraftLogo = useDecodedImage(draftTheme.logoImage);
+  const draftLogo = decodedDraftLogo ?? (draftTheme.logoImage === theme.logoImage ? logo : null);
   const [draftOverrides, setDraftOverrides] = useState<SlideOverrides>(slide.overrides ?? {});
+  // The slide's ON-SCREEN text, editable right here so you change the words while
+  // watching them re-render in the live preview. Spoken narration is a separate
+  // string (re-voiced via TTS in the Narration tab) — the Content panel links to it.
+  const [draftContent, setDraftContent] = useState<SlideContentPatch>({
+    title: slide.title,
+    headline: slide.headline,
+    bullets: slide.bullets,
+  });
   const logoFileRef = useRef<HTMLInputElement>(null);
   const bgFileRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const scopeRef = useRef<HTMLDivElement>(null);
+  // Slide the scope pill (Whole deck / This slide) — same treatment as every
+  // other segmented control, via the shared hook.
+  useSlidingPill(scopeRef, scope);
   // The upload verdict for the background image — the "pixel × pixel" feedback.
   // Seeded so a previously-set image still shows a status when the modal reopens
   // (we don't re-decode it, but we can say it's in place).
@@ -206,7 +454,10 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
   }, [onClose]);
 
   /** The slide as it currently looks with the pending draft applied. */
-  const previewSlide = useMemo<TimedSlide>(() => ({ ...slide, overrides: draftOverrides }), [slide, draftOverrides]);
+  const previewSlide = useMemo<TimedSlide>(
+    () => ({ ...slide, ...draftContent, overrides: draftOverrides }),
+    [slide, draftContent, draftOverrides],
+  );
 
   // What auto-select hashes on. The slide's own words stand in for the document
   // here — the modal never sees the source markdown, and using the CONTENT means
@@ -219,6 +470,22 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
 
   /** What the preview actually resolves to right now (deck + slide merged). */
   const resolved = resolveSlideStyle(previewSlide, draftTheme);
+
+  // Effective effect + motion at the ACTIVE scope: the override when the slide has
+  // pinned one, else the deck value. These drive the chips and sliders so slide
+  // scope shows what the slide is doing NOW — moving a control then pins it.
+  const effEffect = scope === 'deck' ? (draftTheme.colorEffectId ?? 'none') : draftOverrides.colorEffectId;
+  const effReveal = scope === 'deck' ? draftTheme.revealMode : (draftOverrides.revealMode ?? draftTheme.revealMode);
+  const effStagger = scope === 'deck' ? draftTheme.staggerFrames : (draftOverrides.staggerFrames ?? draftTheme.staggerFrames);
+  const effSpring = scope === 'deck' ? draftTheme.spring : (draftOverrides.spring ?? draftTheme.spring);
+  const slideColourPinned =
+    draftOverrides.background !== undefined ||
+    draftOverrides.accent !== undefined ||
+    draftOverrides.foreground !== undefined;
+  const slideMotionPinned =
+    draftOverrides.revealMode !== undefined ||
+    draftOverrides.staggerFrames !== undefined ||
+    draftOverrides.spring !== undefined;
 
   /** Write a value at the ACTIVE scope. At slide scope, `undefined` clears the
    *  pin so the slide follows the deck again. */
@@ -233,10 +500,38 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, transition: transition ?? t.transition }));
     else setDraftOverrides((o) => ({ ...o, transition: transition === AUTO_TRANSITION ? undefined : transition }));
   };
-  const setColor = (key: 'background' | 'accent', value: string | undefined) => {
+  const setColor = (key: 'background' | 'accent' | 'foreground', value: string | undefined) => {
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, [key]: value ?? t[key] }));
     else setDraftOverrides((o) => ({ ...o, [key]: value }));
   };
+  // The colour effect and the motion "feel" are deck values a slide can pin,
+  // with the SAME precedence as colours: an override wins, else the deck. At
+  // slide scope `undefined` clears the pin (follow the deck again); at deck scope
+  // a clear is a no-op, so these keep the current deck value.
+  const setEffect = (id: string | undefined) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, colorEffectId: id ?? t.colorEffectId }));
+    else setDraftOverrides((o) => ({ ...o, colorEffectId: id }));
+  };
+  const setReveal = (m: RevealMode | undefined) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, revealMode: m ?? t.revealMode }));
+    else setDraftOverrides((o) => ({ ...o, revealMode: m }));
+  };
+  const setStagger = (n: number) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, staggerFrames: n }));
+    else setDraftOverrides((o) => ({ ...o, staggerFrames: n }));
+  };
+  // A slide spring is seeded from the deck's when first pinned, so nudging Bounce
+  // alone doesn't reset Speed to a default.
+  const setSpring = (patch: Partial<SpringConfig>) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, spring: { ...t.spring, ...patch } }));
+    else setDraftOverrides((o) => ({ ...o, spring: { ...(o.spring ?? draftTheme.spring), ...patch } }));
+  };
+  /** Clear the per-slide COLOUR pins so the slide follows the deck palette. */
+  const clearSlideColours = () =>
+    setDraftOverrides((o) => ({ ...o, background: undefined, accent: undefined, foreground: undefined }));
+  /** Clear the per-slide MOTION pins so the slide follows the deck feel. */
+  const clearSlideMotion = () =>
+    setDraftOverrides((o) => ({ ...o, revealMode: undefined, staggerFrames: undefined, spring: undefined }));
 
   const slidePinned = Object.values(draftOverrides).some((v) => v !== undefined);
 
@@ -246,7 +541,8 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
   // back to what it already was still counted as a change. Both of these make
   // the Apply button lie about whether anything is actually pending.
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const dirty = !same(draftTheme, theme) || !same(draftOverrides, slide.overrides ?? {});
+  const contentDirty = !same(draftContent, { title: slide.title, headline: slide.headline, bullets: slide.bullets });
+  const dirty = !same(draftTheme, theme) || !same(draftOverrides, slide.overrides ?? {}) || contentDirty;
 
   /** A theme with one field swapped, for rendering a "what would this look like" swatch. */
   const previewWith = (patch: Partial<DeckTheme>): DeckTheme => ({ ...draftTheme, ...patch });
@@ -266,18 +562,23 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
         <header className="pv-modal-head">
           <h3>Design</h3>
           <button className="iconbtn" onClick={onClose} title="Close (Esc)" aria-label="Close design studio">
-            ✕
+            <CloseIcon size={15} />
           </button>
         </header>
 
         {/* ── Scope: the one control that changes what everything else means ── */}
         <div className="pv-scope">
-          <div className="pg-seg" role="tablist" aria-label="What these changes apply to">
+          <div className="pg-seg" role="tablist" aria-label="What these changes apply to" ref={scopeRef}>
             <button
               className={`pg-seg-btn ${scope === 'deck' ? 'active' : ''}`}
               role="tab"
               aria-selected={scope === 'deck'}
-              onClick={() => setScope('deck')}
+              onClick={() => {
+                setScope('deck');
+                // Content and Audio are slide-only tabs (see the Tabs filter
+                // below); if we're on one, move to Style so the body isn't blank.
+                if (tab === 'content' || tab === 'audio') setTab('style');
+              }}
             >
               Whole deck
             </button>
@@ -301,7 +602,12 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
 
         {/* ── Live preview of the pending draft ───────────────────────────── */}
         <div className="pv-modal-preview">
-          <SlideThumb slide={previewSlide} theme={draftTheme} icons={icons} logo={logo} width={280} />
+          <div className="pv-preview-stage">
+            <SlideThumb slide={previewSlide} theme={draftTheme} icons={icons} logo={draftLogo} width={280} />
+            {tab === 'brand' && scope === 'deck' && (draftTheme.logoImage || draftTheme.logoText) && (
+              <LogoDragOverlay theme={draftTheme} setTheme={setDraftTheme} logo={draftLogo} />
+            )}
+          </div>
           {scope === 'slide' && slidePinned && (
             <button className="btn ghost pv-reset" onClick={() => setDraftOverrides({})}>
               Follow deck again
@@ -313,16 +619,129 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
             others did — every tab its own stop, no arrow keys, aria-controls
             pointing nowhere. One implementation means fixing that once. */}
         <Tabs
+          scrollable
           className="pg-tabs pv-modal-tabs"
           itemClassName="pg-tab"
           idPrefix="pv-design"
           label="Design section"
-          options={TABS.map((t) => ({ id: t.id, label: `${t.icon} ${t.label}` }))}
+          options={TABS
+            // Content (the slide's words) and Audio (its narration) are properties
+            // of THIS slide, not the deck — so they only make sense, and only
+            // appear, at slide scope. At deck scope the menu is the deck-wide set:
+            // Style, Layout, Colours, Motion, Media.
+            .filter((t) => scope === 'slide' || (t.id !== 'content' && t.id !== 'audio'))
+            // Audio also needs the parent to supply the narration panel.
+            .filter((t) => t.id !== 'audio' || !!narrationPanel)
+            .map((t) => ({
+              id: t.id,
+              label: (
+                <>
+                  {t.icon} {t.label}
+                </>
+              ),
+            }))}
           value={tab}
           onChange={setTab}
         />
 
         <div className="pv-modal-body">
+          {/* ── Content: the on-screen text ─────────────────────────────────
+              Editable right beside the design so the words change while you watch
+              them re-render in the live preview. This is DISPLAY text; the SPOKEN
+              narration is a separate script (re-voiced via TTS), reached through
+              the bridge below. Deck/slide scope doesn't apply — text is the
+              slide's own, always. */}
+          {tab === 'content' && (
+            <>
+              <p className="pv-note">The words on the slide — the preview updates as you type.</p>
+              <label className="pv-field wide">
+                <span>Title</span>
+                <input
+                  className="pv-input"
+                  type="text"
+                  value={draftContent.title}
+                  onChange={(e) => setDraftContent((c) => ({ ...c, title: e.target.value }))}
+                />
+              </label>
+              <label className="pv-field wide">
+                <span>Headline</span>
+                <input
+                  className="pv-input"
+                  type="text"
+                  value={draftContent.headline}
+                  onChange={(e) => setDraftContent((c) => ({ ...c, headline: e.target.value }))}
+                />
+              </label>
+              <div className="pv-field wide">
+                <span>Bullets</span>
+                {draftContent.bullets.map((b, i) => (
+                  <div className="pv-bullet-row" key={i}>
+                    <input
+                      className="pv-input"
+                      type="text"
+                      value={b}
+                      onChange={(e) =>
+                        setDraftContent((c) => ({
+                          ...c,
+                          bullets: c.bullets.map((x, k) => (k === i ? e.target.value : x)),
+                        }))
+                      }
+                    />
+                    <button
+                      className="iconbtn"
+                      title="Remove bullet"
+                      aria-label="Remove bullet"
+                      onClick={() => setDraftContent((c) => ({ ...c, bullets: c.bullets.filter((_, k) => k !== i) }))}
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
+                ))}
+                {draftContent.bullets.length < MAX_BULLETS && (
+                  <button
+                    className="btn ghost pv-reset"
+                    onClick={() => setDraftContent((c) => ({ ...c, bullets: [...c.bullets, 'New point'] }))}
+                  >
+                    <PlusIcon size={14} /> Add bullet
+                  </button>
+                )}
+              </div>
+
+              {/* Split into more slides from the raw source — highlight spans,
+                  generate a child slide per highlight. The audio is untouched;
+                  children subdivide this slide's window (see core/slideSplit). */}
+              {onSplit && slide.sourceText?.trim() && (
+                <div className="pv-narration-bridge">
+                  <h4 className="pv-group-title">Split into more slides</h4>
+                  <RawTextSplitter sourceText={slide.sourceText} onSplit={onSplit} />
+                </div>
+              )}
+
+              {/* Bridge to the SPOKEN script. On-screen text and narration are
+                  different strings, so editing text here never silently changes
+                  the voice; re-voicing (TTS) + deck realign live under Audio (in
+                  this same editor), or the studio's Narration tab as a fallback. */}
+              {(narrationPanel || onEditNarration) && (
+                <div className="pv-narration-bridge">
+                  <p className="pv-note">
+                    Changing what's <strong>spoken</strong> — and re-voicing it — happens under <strong>Audio</strong>. It
+                    re-synthesises this slide and realigns the whole deck.
+                  </p>
+                  <button className="btn ghost" onClick={() => (narrationPanel ? setTab('audio') : onEditNarration?.())}>
+                    <VolumeIcon size={14} /> Edit narration &amp; voice
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Audio: the spoken narration (TTS) ───────────────────────────
+              The narration editor lives right here, so ONE editor covers content,
+              audio and design. It is the parent's NarrationEditor node — editing
+              the script and Apply re-voices this slide (TTS) and realigns the
+              whole deck. Rendered only when the parent supplies the panel. */}
+          {tab === 'audio' && narrationPanel && <div className="pv-modal-audio">{narrationPanel}</div>}
+
           {/* ── Visual style ──────────────────────────────────────────────────
               The art direction: texture, shape language, type and grain. Every
               card is a REAL render of this slide in that style — the whole point
@@ -344,7 +763,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     onChange={setDraftTheme}
                     slide={previewSlide}
                     icons={icons}
-                    logo={logo}
+                    logo={draftLogo}
                     autoPick={autoPicked}
                     onChooseCustom={() => setTab('colors')}
                     onChooseAuto={() =>
@@ -374,7 +793,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     slide={previewSlide}
                     theme={previewWith({ layoutMode: 'auto' })}
                     icons={icons}
-                    logo={logo}
+                    logo={draftLogo}
                     width={132}
                     label="Auto · per section"
                     selected={draftTheme.layoutMode === 'auto'}
@@ -387,7 +806,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     slide={{ ...previewSlide, overrides: { ...draftOverrides, layout: undefined } }}
                     theme={draftTheme}
                     icons={icons}
-                    logo={logo}
+                    logo={draftLogo}
                     width={132}
                     label="Follow deck"
                     selected={draftOverrides.layout === undefined}
@@ -400,7 +819,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     slide={{ ...previewSlide, overrides: { ...draftOverrides, layout } }}
                     theme={draftTheme}
                     icons={icons}
-                    logo={logo}
+                    logo={draftLogo}
                     width={132}
                     label={LAYOUT_LABELS[layout]}
                     selected={resolved.layout === layout && (scope === 'deck' ? draftTheme.layoutMode === layout : draftOverrides.layout === layout)}
@@ -424,7 +843,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                         slide={previewSlide}
                         theme={applyPreset(draftTheme, p.id)}
                         icons={icons}
-                        logo={logo}
+                        logo={draftLogo}
                         width={132}
                         label={p.name}
                         selected={draftTheme.presetId === p.id}
@@ -453,25 +872,22 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     onChange={(e) => setColor('accent', e.target.value)}
                   />
                 </label>
-                {scope === 'deck' ? (
-                  <label className="pv-field">
-                    <span>Text</span>
-                    <input
-                      type="color"
-                      value={draftTheme.foreground}
-                      onChange={(e) => setDraftTheme((t) => ({ ...t, foreground: e.target.value }))}
-                    />
-                  </label>
-                ) : (
-                  <button
-                    className="btn ghost pv-reset"
-                    onClick={() => setDraftOverrides((o) => ({ ...o, background: undefined, accent: undefined }))}
-                  >
-                    Use deck colours
-                  </button>
-                )}
+                <label className="pv-field">
+                  <span>Text</span>
+                  <input
+                    type="color"
+                    value={scope === 'deck' ? draftTheme.foreground : (draftOverrides.foreground ?? draftTheme.foreground)}
+                    onChange={(e) => setColor('foreground', e.target.value)}
+                  />
+                </label>
               </div>
+              {scope === 'slide' && slideColourPinned && (
+                <button className="btn ghost pv-reset" onClick={clearSlideColours}>
+                  Use deck colours
+                </button>
+              )}
 
+              {/* Font is typography — a deck-wide decision, not a per-slide one. */}
               {scope === 'deck' && (
                 <label className="pv-field wide">
                   <span>Font</span>
@@ -490,31 +906,41 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
               )}
 
               {/* ── Colour effect ─────────────────────────────────────────────
-                  A directional accent gradient over the backdrop, some of them
-                  animated. Deck-wide, so deck scope only — a single slide with a
-                  drifting wash the others lack reads as a glitch, not emphasis. */}
-              {scope === 'deck' && (
-                <>
-                  <h4 className="pv-group-title" style={{ marginTop: 8 }}>
-                    Effect
-                    <span className="pv-note-inline"> — direction &amp; motion of the colour wash</span>
-                  </h4>
-                  <div className="pv-chip-grid">
-                    {COLOR_EFFECTS.map((fx) => (
-                      <button
-                        key={fx.id}
-                        type="button"
-                        className={`pv-optchip ${(draftTheme.colorEffectId ?? 'none') === fx.id ? 'selected' : ''}`}
-                        title={fx.animate ? `${fx.name} · animated` : fx.name}
-                        onClick={() => setDraftTheme((t) => ({ ...t, colorEffectId: fx.id }))}
-                      >
-                        {fx.name}
-                        {fx.animate && <span className="pv-fx-motion" aria-label="animated"> ⟳</span>}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
+                  A directional accent gradient over the backdrop, some animated.
+                  Available per-slide too now: pin a wash on one slide for emphasis,
+                  or set it on the deck and let slides follow. In slide scope
+                  "Follow deck" clears the pin. */}
+              <h4 className="pv-group-title" style={{ marginTop: 8 }}>
+                Effect
+                <span className="pv-note-inline"> — direction &amp; motion of the colour wash</span>
+              </h4>
+              <div className="pv-chip-grid">
+                {scope === 'slide' && (
+                  <button
+                    type="button"
+                    className={`pv-optchip ${draftOverrides.colorEffectId === undefined ? 'selected' : ''}`}
+                    onClick={() => setEffect(undefined)}
+                  >
+                    Follow deck
+                  </button>
+                )}
+                {COLOR_EFFECTS.map((fx) => (
+                  <button
+                    key={fx.id}
+                    type="button"
+                    className={`pv-optchip ${effEffect === fx.id ? 'selected' : ''}`}
+                    title={fx.animate ? `${fx.name} · animated` : fx.name}
+                    onClick={() => setEffect(fx.id)}
+                  >
+                    {fx.name}
+                    {fx.animate && (
+                      <span className="pv-fx-motion" aria-label="animated">
+                        <MotionIcon size={11} />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
             </>
           )}
 
@@ -559,80 +985,92 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                   : 'Play the deck to see transitions in motion — thumbnails show the settled frame.'}
               </p>
 
-              {scope === 'deck' && (
-                <>
-                  <h4 className="pv-group-title">Feel</h4>
-                  <div className="pv-field wide">
-                    <span>Reveal</span>
-                    <div className="pv-optgrid">
-                      {REVEAL_MODES.map((m) => (
-                        <button
-                          key={m}
-                          className={`pv-optchip ${draftTheme.revealMode === m ? 'selected' : ''}`}
-                          onClick={() => setDraftTheme((t) => ({ ...t, revealMode: m }))}
-                        >
-                          {REVEAL_LABELS[m]}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <p className="pv-note">
-                    On cue: each bullet, icon and arrow appears as the narrator reaches it. Slides with no narration fall
-                    back to the stagger below.
-                  </p>
-                  <label className="pv-field wide">
-                    <span>Element stagger · {draftTheme.staggerFrames} frames</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={20}
-                      step={1}
-                      value={draftTheme.staggerFrames}
-                      onChange={(e) => setDraftTheme((t) => ({ ...t, staggerFrames: Number(e.target.value) }))}
-                      disabled={draftTheme.revealMode === 'instant'}
-                    />
-                  </label>
-                  <div className="pv-row">
-                    <label className="pv-field">
-                      <span>Bounce</span>
-                      <input
-                        type="range"
-                        min={4}
-                        max={30}
-                        step={1}
-                        value={34 - draftTheme.spring.damping}
-                        onChange={(e) =>
-                          setDraftTheme((t) => ({ ...t, spring: { ...t.spring, damping: 34 - Number(e.target.value) } }))
-                        }
-                      />
-                    </label>
-                    <label className="pv-field">
-                      <span>Speed</span>
-                      <input
-                        type="range"
-                        min={40}
-                        max={260}
-                        step={5}
-                        value={draftTheme.spring.stiffness}
-                        onChange={(e) =>
-                          setDraftTheme((t) => ({ ...t, spring: { ...t.spring, stiffness: Number(e.target.value) } }))
-                        }
-                      />
-                    </label>
+              {/* Feel — now available per-slide too. Each control writes at the
+                  active scope; in slide scope moving anything pins it and
+                  "Follow deck" clears it back. The sliders show the EFFECTIVE
+                  value (override, else deck) so a following slide still reads. */}
+              <h4 className="pv-group-title">Feel</h4>
+              <div className="pv-field wide">
+                <span>Reveal</span>
+                <div className="pv-optgrid">
+                  {scope === 'slide' && (
                     <button
-                      className="btn ghost pv-reset"
-                      onClick={() =>
-                        setDraftTheme((t) => ({ ...t, spring: DEFAULT_SPRING, staggerFrames: 8, revealMode: 'narration' }))
-                      }
+                      className={`pv-optchip ${draftOverrides.revealMode === undefined ? 'selected' : ''}`}
+                      onClick={() => setReveal(undefined)}
                     >
-                      Reset
+                      Follow deck
                     </button>
-                  </div>
-                  <p className="pv-note">
-                    A longer stagger means more animated frames per slide, which makes video export a little slower.
-                  </p>
-                </>
-              )}
+                  )}
+                  {REVEAL_MODES.map((m) => (
+                    <button
+                      key={m}
+                      className={`pv-optchip ${(scope === 'deck' ? draftTheme.revealMode === m : draftOverrides.revealMode === m) ? 'selected' : ''}`}
+                      onClick={() => setReveal(m)}
+                    >
+                      {REVEAL_LABELS[m]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="pv-note">
+                On cue: each bullet, icon and arrow appears as the narrator reaches it. Slides with no narration fall
+                back to the stagger below.
+              </p>
+              <label className="pv-field wide">
+                <span>Element stagger · {effStagger} frames</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={20}
+                  step={1}
+                  value={effStagger}
+                  onChange={(e) => setStagger(Number(e.target.value))}
+                  disabled={effReveal === 'instant'}
+                />
+              </label>
+              <div className="pv-row">
+                <label className="pv-field">
+                  <span>Bounce</span>
+                  <input
+                    type="range"
+                    min={4}
+                    max={30}
+                    step={1}
+                    value={34 - effSpring.damping}
+                    onChange={(e) => setSpring({ damping: 34 - Number(e.target.value) })}
+                  />
+                </label>
+                <label className="pv-field">
+                  <span>Speed</span>
+                  <input
+                    type="range"
+                    min={40}
+                    max={260}
+                    step={5}
+                    value={effSpring.stiffness}
+                    onChange={(e) => setSpring({ stiffness: Number(e.target.value) })}
+                  />
+                </label>
+                {scope === 'deck' ? (
+                  <button
+                    className="btn ghost pv-reset"
+                    onClick={() =>
+                      setDraftTheme((t) => ({ ...t, spring: DEFAULT_SPRING, staggerFrames: 8, revealMode: 'narration' }))
+                    }
+                  >
+                    Reset
+                  </button>
+                ) : (
+                  <button className="btn ghost pv-reset" disabled={!slideMotionPinned} onClick={clearSlideMotion}>
+                    Follow deck
+                  </button>
+                )}
+              </div>
+              <p className="pv-note">
+                {scope === 'slide'
+                  ? 'Motion set here applies to this slide only; “Follow deck” returns it to the deck’s feel.'
+                  : 'A longer stagger means more animated frames per slide, which makes video export a little slower.'}
+              </p>
             </>
           )}
 
@@ -641,7 +1079,7 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
             <>
               {scope === 'slide' ? (
                 <p className="pv-note">
-                  Branding is deck-wide — switch to <strong>Whole deck</strong> to change the logo.
+                  Logo &amp; background are deck-wide — switch to <strong>Whole deck</strong> to change them.
                 </p>
               ) : (
                 <>
@@ -710,18 +1148,64 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
                     </button>
                   )}
 
-                  <label className="pv-field wide">
+                  {/* Position: eight named anchors laid out as they sit on the
+                      slide (3×3, the reserved centre cell toggles free placement),
+                      plus dragging the box on the preview above — both write the
+                      same `logoPosition`/`logoCustom`. */}
+                  <div className="pv-field wide">
                     <span>Position</span>
-                    <select
-                      className="model-select"
-                      value={draftTheme.logoPosition}
-                      onChange={(e) => setDraftTheme((t) => ({ ...t, logoPosition: e.target.value as LogoPosition }))}
-                    >
-                      <option value="top-left">Top left</option>
-                      <option value="top-right">Top right</option>
-                      <option value="bottom-left">Bottom left</option>
-                      <option value="bottom-right">Bottom right</option>
-                    </select>
+                    <div className="pv-logo-anchors" role="group" aria-label="Logo position">
+                      {LOGO_ANCHOR_GRID.map((anchor) =>
+                        anchor ? (
+                          <button
+                            key={anchor}
+                            type="button"
+                            className={`pv-anchor ${draftTheme.logoPosition === anchor ? 'active' : ''}`}
+                            title={LOGO_ANCHOR_LABELS[anchor]}
+                            aria-label={LOGO_ANCHOR_LABELS[anchor]}
+                            aria-pressed={draftTheme.logoPosition === anchor}
+                            onClick={() => setDraftTheme((t) => ({ ...t, logoPosition: anchor }))}
+                          >
+                            <span className="pv-anchor-dot" />
+                          </button>
+                        ) : (
+                          <button
+                            key="custom"
+                            type="button"
+                            className={`pv-anchor pv-anchor-custom ${draftTheme.logoPosition === 'custom' ? 'active' : ''}`}
+                            title="Custom — drag the logo on the preview"
+                            aria-label="Custom placement"
+                            aria-pressed={draftTheme.logoPosition === 'custom'}
+                            onClick={() =>
+                              setDraftTheme((t) => ({
+                                ...t,
+                                logoPosition: 'custom',
+                                logoCustom: t.logoCustom ?? { x: 0.5, y: 0.5 },
+                              }))
+                            }
+                          >
+                            <PlusIcon size={12} />
+                          </button>
+                        ),
+                      )}
+                    </div>
+                    <span className="pv-logo-hint" style={{ marginTop: 4 }}>
+                      Or drag the logo on the preview to place it freely.
+                    </span>
+                  </div>
+
+                  {/* Size: a multiple of the base logo, independent of position.
+                      Mirrors the corner resize handle on the preview. */}
+                  <label className="pv-field wide">
+                    <span>Logo size · {Math.round((draftTheme.logoScale ?? 1) * 100)}%</span>
+                    <input
+                      type="range"
+                      min={LOGO_SCALE_MIN}
+                      max={LOGO_SCALE_MAX}
+                      step={0.05}
+                      value={draftTheme.logoScale ?? 1}
+                      onChange={(e) => setDraftTheme((t) => ({ ...t, logoScale: Number(e.target.value) }))}
+                    />
                   </label>
 
                   <label className="pv-check">
@@ -786,7 +1270,14 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
 
                   {bgVerdict && (
                     <p className={`pv-bg-verdict lvl-${bgVerdict.level}`} role="status">
-                      {bgVerdict.level === 'good' ? '✓' : bgVerdict.level === 'warn' ? '⚠' : '✕'} {bgVerdict.message}
+                      {bgVerdict.level === 'good' ? (
+                        <CheckIcon size={13} />
+                      ) : bgVerdict.level === 'warn' ? (
+                        <WarningIcon size={13} />
+                      ) : (
+                        <XCircleIcon size={13} />
+                      )}{' '}
+                      {bgVerdict.message}
                     </p>
                   )}
 
@@ -826,7 +1317,11 @@ export function DesignStudio({ slide, theme, icons, logo, onApply, onClose }: De
           <button className="btn ghost" onClick={onClose}>
             {dirty ? 'Discard' : 'Close'}
           </button>
-          <button className="btn" onClick={() => onApply(draftTheme, draftOverrides)} disabled={!dirty}>
+          <button
+            className="btn"
+            onClick={() => onApply(draftTheme, draftOverrides, contentDirty ? draftContent : undefined)}
+            disabled={!dirty}
+          >
             {dirty ? 'Apply changes' : 'Apply'}
           </button>
         </footer>

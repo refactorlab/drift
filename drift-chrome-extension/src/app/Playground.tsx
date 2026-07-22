@@ -27,13 +27,37 @@ import { getSettings, patchSettings } from '../state/settings';
 import { saveTextFile } from '../core/saveFile';
 import { PresentationTool } from './presentation/PresentationTool';
 import { Segmented, Tabs, tabPanelId, ProgressBar } from '../ui/controls';
+import {
+  VolumeIcon,
+  PresentationIcon,
+  FileTextIcon,
+  DownloadIcon,
+  WarningIcon,
+  CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+} from '../ui/icons';
 
 type Tool = 'tts' | 'presentation';
 type Status = 'idle' | 'model' | 'working' | 'done' | 'error';
 
 const TOOL_TABS = [
-  { id: 'tts', label: '🔊 Text to Speech' },
-  { id: 'presentation', label: '🎬 Generate Presentation' },
+  {
+    id: 'tts',
+    label: (
+      <>
+        <VolumeIcon size={15} /> Text to Speech
+      </>
+    ),
+  },
+  {
+    id: 'presentation',
+    label: (
+      <>
+        <PresentationIcon size={15} /> Generate Presentation
+      </>
+    ),
+  },
 ] as const;
 
 const SOURCE_OPTIONS = [
@@ -400,7 +424,9 @@ function TextToSpeech() {
               e.target.value = ''; // allow re-picking the same file
             }}
           />
-          <div className="pg-drop-icon">📄</div>
+          <div className="pg-drop-icon">
+            <FileTextIcon size={28} />
+          </div>
           {fileName ? (
             <>
               <div className="pg-drop-main">{fileName}</div>
@@ -456,7 +482,9 @@ function TextToSpeech() {
           knob, not a decision the user has to make. */}
       <section className="pv-step">
         <button className="pv-disclosure" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((v) => !v)}>
-          <span className="pv-disclosure-caret">{advancedOpen ? '▾' : '▸'}</span>
+          <span className="pv-disclosure-caret">
+            {advancedOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+          </span>
           Advanced · batching
           {!advancedOpen && (
             <span className="pv-disclosure-value">{SPLIT_OPTIONS.find((o) => o.id === splitMode)?.label}</span>
@@ -526,7 +554,7 @@ function TextToSpeech() {
           user is looking elsewhere. Silence would read as "still working". */}
       {error && (
         <div className="pg-error" role="alert">
-          ⚠ {error}
+          <WarningIcon size={16} /> {error}
         </div>
       )}
 
@@ -534,7 +562,9 @@ function TextToSpeech() {
       {result && status === 'done' && (
         <div className="pg-result">
           <div className="pg-result-head">
-            <span className="pg-result-title">✓ MP3 ready</span>
+            <span className="pg-result-title">
+              <CheckCircleIcon size={15} /> MP3 ready
+            </span>
             <span className="pg-result-meta">
               {fmtDuration(result.durationSeconds)} · {fmtBytes(result.bytes)} · {result.voice} · {result.batchCount} batch
               {result.batchCount === 1 ? '' : 'es'}
@@ -543,14 +573,14 @@ function TextToSpeech() {
           <audio className="pg-audio" src={result.url} controls />
           <div className="pg-result-actions">
             <button className="btn pg-download" onClick={() => void download()}>
-              ⬇ Download MP3
+              <DownloadIcon size={15} /> Download MP3
             </button>
             <button
               className="btn ghost pg-download"
               onClick={() => void downloadTranscript()}
               title="Timed transcript: each segment's text and its start/end time in the MP3"
             >
-              ⬇ Transcript JSON
+              <DownloadIcon size={15} /> Transcript JSON
             </button>
           </div>
         </div>

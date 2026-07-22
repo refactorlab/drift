@@ -1993,6 +1993,15 @@ runs:
         # stays one token). Anything outside the keep-set becomes a
         # space — em-dashes, arrows, emoji, smart quotes decompose
         # byte-wise under LC_ALL=C and collapse together via `tr -s`.
+        # CRUCIAL: typographic apostrophes (' ' ʼ ＇ ՚) must be folded to
+        # the ASCII `'` BEFORE the keep-set `tr -c`, otherwise a smart
+        # apostrophe inside a word decomposes byte-wise to spaces and
+        # SPLITS the contraction ("don't" → "don t" → eSpeak says "don"
+        # "t"). An LLM briefing routinely emits U+2019 in contractions.
+        # We use per-char `sed` substitutions (literal UTF-8 bytes matched
+        # as pure bytes under LC_ALL=C — portable on BSD + GNU sed) rather
+        # than a bracket class, which is byte-unsafe on multibyte input.
+        # Mirrors src/core/ttsSanitize.ts step 5b (the extension's SSOT copy).
         # File-extension and intra-word-period normalization: an LLM
         # briefing may emit identifiers like `comment.test.ts` or
         # `runtime.test.ts`. eSpeak phonemizes the `.ts` part character-
@@ -2058,6 +2067,7 @@ runs:
           | LC_ALL=C sed -E 's/([0-9]),([0-9])/\1\2/g; s/([0-9]),([0-9])/\1\2/g; s/[0-9]{5,}/number/g' \
           | LC_ALL=C sed -E 's/([a-zA-Z])\.([a-zA-Z])/\1 \2/g; s/([a-zA-Z])\.([a-zA-Z])/\1 \2/g' \
           | LC_ALL=C tr '\n\r\t' '   ' \
+          | LC_ALL=C sed -e "s/’/'/g" -e "s/‘/'/g" -e "s/ʼ/'/g" -e "s/＇/'/g" -e "s/՚/'/g" \
           | LC_ALL=C tr -c "A-Za-z0-9.,!?;:' " ' ' \
           | LC_ALL=C tr '!?;:' '.' \
           | LC_ALL=C tr -s ' .' \

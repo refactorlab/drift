@@ -97,8 +97,12 @@ export function installChromeMock(): ChromeMock {
       },
     },
     runtime: {
+      id: 'test-extension-id',
       lastError: undefined as { message?: string } | undefined,
       getURL: (path: string) => `chrome-extension://test/${path.replace(/^\//, '')}`,
+      getManifest: () => ({ version: '0.1.0' }),
+      requestUpdateCheck: async () => ({ status: 'no_update' as const }),
+      reload: () => {},
       sendMessage: (msg: unknown, cb?: (res: unknown) => void) => {
         Promise.resolve(responder(msg)).then(
           (res) => cb?.(res),
@@ -106,6 +110,8 @@ export function installChromeMock(): ChromeMock {
         );
       },
       onMessage: noopHub(),
+      onInstalled: noopHub(),
+      onUpdateAvailable: noopHub(),
     },
     tabs: {
       query: async () => (activeTab ? [activeTab] : []),

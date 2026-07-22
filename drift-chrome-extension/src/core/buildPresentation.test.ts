@@ -183,7 +183,9 @@ describe('buildPresentation', () => {
   });
 
   it('batches narration PER SECTION by sentence — so no batch spans a slide', async () => {
-    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
+    // sentencePauseMs:0 → the packed multi-sentence batching this test was written
+    // for (the per-sentence pause path is covered in its own block below).
+    const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, sentencePauseMs: 0 });
     const sectionTexts = build.sections.map((s) => s.text);
     // The transcript is the sections' batches laid end to end — NOT the whole
     // document split at once. On this doc the global split merges the three short
@@ -200,6 +202,7 @@ describe('buildPresentation', () => {
       ttsProvider: fakeTts(),
       skipIcons: true,
       ttsMode: 'char',
+      sentencePauseMs: 0, // packed 'char' batching, matched by the packed oracle below
     });
     const sectionTexts = build.sections.map((s) => s.text);
     const expected = splitSectionsForSpeech(sectionTexts, 'char', DEFAULT_BATCH_CHARS).flatMap((s) => s.batches);
@@ -234,6 +237,88 @@ describe('buildPresentation', () => {
   it('carries the verbatim source onto each slide for narration traceability', async () => {
     const build = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true });
     build.slides.forEach((s, i) => expect(s.sourceText).toBe(build.sections[i].text));
+  });
+});
+
+describe('buildPresentation — sentence pause', () => {
+  // A voice that emits a FIXED slice per call, so every sentence contributes the
+  // same audio and the pause arithmetic is exact and easy to reason about.
+  function fixedTts(secondsPerCall = 0.1): TtsProvider {
+    return {
+      id: 'fixed',
+      label: 'Fixed',
+      async isAvailable() {
+        return true;
+      },
+      async synthesize(req: SynthRequest) {
+        const samples = new Float32Array(Math.round(secondsPerCall * KOKORO_SAMPLE_RATE));
+        return {
+          wav: encodeWavFromFloat32(samples, KOKORO_SAMPLE_RATE),
+          durationSeconds: secondsPerCall,
+          sampleRate: KOKORO_SAMPLE_RATE,
+          voice: req.voice ?? 'af_heart',
+          spoken: req.text,
+        };
+      },
+    };
+  }
+
+  it('the default build is PER-SENTENCE (one segment per sentence), unlike packed', async () => {
+    const paused = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true }); // default 1000ms → on
+    const packed = await buildPresentation({ markdown: MD, ttsProvider: fakeTts(), skipIcons: true, sentencePauseMs: 0 });
+    const perSentence = splitSectionsForSpeech(
+      packed.sections.map((s) => s.text),
+      'sentence',
+      DEFAULT_BATCH_TOKENS,
+      { perSentence: true },
+    ).flatMap((s) => s.batches);
+    expect(paused.transcript).toHaveLength(perSentence.length);
+    // The three short sections hold multiple sentences, so per-sentence yields
+    // strictly more segments than the packed default did.
+    expect(paused.transcript.length).toBeGreaterThan(packed.transcript.length);
+    // Still exactly synced and lossless — the pause changes pacing, not the mapping.
+    expect(paused.alignment.exact).toBe(true);
+    expect(paused.transcript.map((t) => t.raw).join('')).toBe(paused.speechSource);
+    for (let i = 1; i < paused.slides.length; i++) expect(paused.slides[i].start).toBe(paused.slides[i - 1].end);
+  });
+
+  it('adds exactly `pauseMs` of silence after each sentence, extending the deck', async () => {
+    const secPerCall = 0.1;
+    const pauseMs = 400;
+    const build = await buildPresentation({
+      markdown: MD,
+      ttsProvider: fixedTts(secPerCall),
+      skipIcons: true,
+      sentencePauseMs: pauseMs,
+    });
+    // Every batch here is a whole short sentence (no escalation), so every segment
+    // is audio + the pause: fixed call length plus the beat.
+    const expectedSeg = secPerCall + pauseMs / 1000;
+    for (const seg of build.transcript) {
+      expect(seg.end - seg.start).toBeCloseTo(expectedSeg, 2);
+    }
+    expect(build.durationSeconds).toBeCloseTo(build.transcript.length * expectedSeg, 2);
+    expect(build.alignment.exact).toBe(true);
+  });
+
+  it('a larger pause only adds silence — the spoken content (raw partition) is identical', async () => {
+    const a = await buildPresentation({ markdown: MD, ttsProvider: fixedTts(), skipIcons: true, sentencePauseMs: 1 });
+    const b = await buildPresentation({ markdown: MD, ttsProvider: fixedTts(), skipIcons: true, sentencePauseMs: 600 });
+    // Same per-sentence split → same segments, same words, same count…
+    expect(b.transcript).toHaveLength(a.transcript.length);
+    expect(b.transcript.map((t) => t.raw)).toEqual(a.transcript.map((t) => t.raw));
+    // …only the deck got longer, by (segments × the extra 599ms).
+    const extraPerSeg = (600 - 1) / 1000;
+    expect(b.durationSeconds).toBeCloseTo(a.durationSeconds + a.transcript.length * extraPerSeg, 2);
+    expect(b.durationSeconds).toBeGreaterThan(a.durationSeconds);
+  });
+
+  it('pause 0 disables the beat and restores multi-sentence packing (fewer segments)', async () => {
+    const off = await buildPresentation({ markdown: MD, ttsProvider: fixedTts(), skipIcons: true, sentencePauseMs: 0 });
+    const on = await buildPresentation({ markdown: MD, ttsProvider: fixedTts(), skipIcons: true, sentencePauseMs: 300 });
+    expect(off.transcript.length).toBeLessThan(on.transcript.length);
+    // With no pause, a segment is pure audio: exactly the fixed call length.
+    for (const seg of off.transcript) expect(seg.end - seg.start).toBeCloseTo(0.1, 2);
   });
 });
 

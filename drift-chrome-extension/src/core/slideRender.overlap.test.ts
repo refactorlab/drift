@@ -171,3 +171,55 @@ describe('layouts never draw text on top of other text', () => {
     }
   });
 });
+
+// The responsive-fit contract at MAX density: twelve points in EVERY layout must
+// (a) all be drawn, (b) stay inside the 1280×720 stage, and (c) still not overlap.
+// Uses the same font-aware measure, so the wrapping/fitting that fitFont performs
+// here matches a real canvas.
+const BULLETS_12 = Array.from(
+  { length: 12 },
+  (_, i) => `Point ${i + 1} covers a distinct control the deck must keep legible densely`,
+);
+
+function denseSlide(layout: SlideLayout): TimedSlide {
+  return { ...longSlide(layout), bullets: BULLETS_12, iconKeywords: ['shield'] };
+}
+
+describe('every layout fits twelve points inside the stage without overlap', () => {
+  const at = 60;
+
+  it.each([...SLIDE_LAYOUTS])('%s keeps all twelve points on-stage and clear', (layout) => {
+    const { ctx, draws } = measuringContext();
+    renderFrame(ctx, [denseSlide(layout)], at, { theme: DEFAULT_THEME, icons: new Map(), logo: null });
+
+    const isBody = (d: TextDraw) => d.text.replace(/\s/g, '').length >= 3;
+    const body = draws.filter(isBody);
+    expect(body.length, `${layout} drew no body text at 12 points`).toBeGreaterThan(0);
+
+    // (b) Nothing drawn outside the stage. A generous 6px tolerance absorbs the
+    // baseline/descent approximation; a card marching off the bottom or a cell
+    // collapsing past the right edge blows well past it.
+    for (const d of body) {
+      const [l, r] = xExtent(d);
+      const [top, bot] = band(d);
+      expect(l, `${layout}: "${d.text.slice(0, 24)}…" runs off the left (x=${l.toFixed(0)})`).toBeGreaterThan(-6);
+      expect(r, `${layout}: "${d.text.slice(0, 24)}…" runs off the right (x=${r.toFixed(0)})`).toBeLessThan(STAGE_WIDTH + 6);
+      expect(top, `${layout}: "${d.text.slice(0, 24)}…" runs off the top (y=${top.toFixed(0)})`).toBeGreaterThan(-6);
+      expect(bot, `${layout}: "${d.text.slice(0, 24)}…" runs off the bottom (y=${bot.toFixed(0)})`).toBeLessThan(STAGE_HEIGHT + 6);
+    }
+
+    // (c) No two body blocks collide.
+    for (let i = 0; i < body.length; i++) {
+      for (let j = i + 1; j < body.length; j++) {
+        const [aTop, aBot] = band(body[i]);
+        const [bTop, bBot] = band(body[j]);
+        const verticalOverlap = Math.min(aBot, bBot) - Math.max(aTop, bTop);
+        if (verticalOverlap > 4 && horizontallyNear(body[i], body[j])) {
+          throw new Error(
+            `${layout}: "${body[i].text}" (y=${body[i].y}) overlaps "${body[j].text}" (y=${body[j].y}) at 12 points`,
+          );
+        }
+      }
+    }
+  });
+});

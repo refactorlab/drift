@@ -25,7 +25,7 @@
 // Everything visual still lives behind the Design button, at whichever scope the
 // user picks. Text here, look there — see SlideEditor's header for why.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getSharedTtsProvider } from '../../core/ttsEngine';
 import { isTtsAvailable, downloadTts } from '../../core/ttsStore';
 import { KOKORO_VOICE_SID, DEFAULT_VOICE } from '../../core/ttsProvider';
@@ -38,13 +38,22 @@ import {
   type BuildProgress,
   type PresentationBuild,
 } from '../../core/buildPresentation';
-import { DEFAULT_BATCH_CHARS, DEFAULT_BATCH_TOKENS, type SplitMode } from '../../core/ttsBatch';
+import {
+  DEFAULT_BATCH_CHARS,
+  DEFAULT_BATCH_TOKENS,
+  DEFAULT_SENTENCE_PAUSE_MS,
+  clampSentencePauseMs,
+  type SplitMode,
+  type BatchProgress,
+} from '../../core/ttsBatch';
 import { exportDeckVideo, type VideoProgress } from '../../core/slideVideo';
 import { exportDeckVideoFast, canExportFast } from '../../core/slideVideoFast';
 import { STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide } from '../../core/slideRender';
 import { DEFAULT_THEME, applyVisualStyle, type DeckTheme } from '../../core/slideTheme';
 import { formatTimecode } from '../../core/slideTiming';
 import { buildSlideCues } from '../../core/slideChoreography';
+import { setSlideEnd, addSlideAfter, removeSlide, normalizeTimeline } from '../../core/slideTimeline';
+import { splitSlideByHighlights, type HighlightSpan } from '../../core/slideSplit';
 import { buildTimedTranscript, toChapterVtt } from '../../core/timedTranscript';
 import { splitMarkdownSections } from '../../core/markdownSections';
 import { getSettings, patchSettings } from '../../state/settings';
@@ -52,8 +61,28 @@ import { saveTextFile } from '../../core/saveFile';
 import { DeckStage } from './DeckStage';
 import { SlideEditor } from './SlideEditor';
 import { DesignStudio } from './DesignStudio';
+import { NarrationEditor } from './NarrationEditor';
+import { DocumentOutline } from './DocumentOutline';
 import { useRenderAssets } from './useRenderAssets';
+import { refineSlide } from '../../core/presentation';
+import { applyNarrationEdits, type NarrationEdit } from '../../core/narrationEdit';
 import { Segmented, Tabs, tabPanelId, ProgressBar, Toggle } from '../../ui/controls';
+import {
+  DownloadIcon,
+  PencilIcon,
+  FileTextIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  FilmIcon,
+  ThermometerIcon,
+  SnowflakeIcon,
+  PauseIcon,
+  PlayIcon,
+  CheckCircleIcon,
+  WarningIcon,
+  VolumeIcon,
+  SparkleIcon,
+} from '../../ui/icons';
 import { GenerationGovernor, type GovernorSnapshot } from '../../core/generationGovernor';
 import { StylePicker } from './StylePicker';
 import {
@@ -69,7 +98,7 @@ type Status = 'idle' | 'model' | 'building' | 'ready' | 'error';
 
 /** Which studio panel is showing. Export leads: it is the terminal action, and
  *  defaulting to it means the deck's whole point is never behind a click. */
-type StudioTab = 'export' | 'slide';
+type StudioTab = 'export' | 'slide' | 'narration';
 
 const SOURCE_OPTIONS = [
   { id: 'paste', label: 'Paste markdown' },
@@ -83,8 +112,30 @@ const SPLIT_OPTIONS = [
 ] as const;
 
 const STUDIO_TABS = [
-  { id: 'export', label: '⬇ Export' },
-  { id: 'slide', label: '✎ Slide' },
+  {
+    id: 'export',
+    label: (
+      <>
+        <DownloadIcon size={14} /> Export
+      </>
+    ),
+  },
+  {
+    id: 'slide',
+    label: (
+      <>
+        <PencilIcon size={14} /> Slide
+      </>
+    ),
+  },
+  {
+    id: 'narration',
+    label: (
+      <>
+        <VolumeIcon size={14} /> Narration
+      </>
+    ),
+  },
 ] as const;
 
 /** Section token budget → how many slides you get. The labels are what the user
@@ -149,6 +200,10 @@ export function PresentationTool() {
   // decimal-aware) therefore mean slides change on a natural pause instead of
   // mid-clause.
   const [splitMode, setSplitMode] = useState<SplitMode>('sentence');
+  // Silence after each spoken sentence — a pacing beat. Default 1000ms (a full
+  // second); a smaller value tightens the gap between sentences. 0 turns it off AND
+  // restores the faster multi-sentence batching (see ttsBatch.sentencePauseMs). Persisted.
+  const [sentencePauseMs, setSentencePauseMs] = useState(DEFAULT_SENTENCE_PAUSE_MS);
 
   // ── Build state ──────────────────────────────────────────────────────
   const [status, setStatus] = useState<Status>('idle');
@@ -165,6 +220,36 @@ export function PresentationTool() {
   const [setupOpen, setSetupOpen] = useState(true);
   const [studioTab, setStudioTab] = useState<StudioTab>('export');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  // ── Narration editor state ───────────────────────────────────────────
+  // The playhead lifted out of DeckStage so the karaoke rows can follow it, and
+  // a nonce'd seek request so a karaoke line / outline click can jump the deck to
+  // an exact time (finer than a slide boundary).
+  const [playheadSeconds, setPlayheadSeconds] = useState(0);
+  const [seekRequest, setSeekRequest] = useState<{ seconds: number; nonce: number } | null>(null);
+  const seekNonce = useRef(0);
+  const seekTo = useCallback((seconds: number) => {
+    seekNonce.current += 1;
+    setSeekRequest({ seconds, nonce: seekNonce.current });
+  }, []);
+  // A narration Apply (re-synthesis + re-time) in flight — its own controller and
+  // progress, kept apart from the build's so "cancel THIS" is unambiguous.
+  const [applying, setApplying] = useState(false);
+  const [applyProg, setApplyProg] = useState<BatchProgress | null>(null);
+  const applyAbortRef = useRef<AbortController | null>(null);
+  // Split-from-highlights: the AI writes each new slide's title/headline/bullets
+  // from its span text. Deterministic slides appear instantly; this tracks the
+  // async AI pass that upgrades them, so the studio can show progress + Cancel.
+  const [splitProg, setSplitProg] = useState<{ current: number; total: number } | null>(null);
+  const splitAbortRef = useRef<AbortController | null>(null);
+  // The synthesis params the CURRENT deck was built with, captured at build time
+  // so a re-synth batches — and paces — a section exactly like the rest of the
+  // deck even if the setup sliders have since moved. Voice rides on the build.
+  const synthParamsRef = useRef<{ speed: number; mode: SplitMode; sentencePauseMs: number }>({
+    speed: 1,
+    mode: 'sentence',
+    sentencePauseMs: DEFAULT_SENTENCE_PAUSE_MS,
+  });
 
   // ── Overheating guard ────────────────────────────────────────────────
   // Pause + a periodic cooldown so a long build doesn't cook the laptop. The
@@ -220,6 +305,7 @@ export function PresentationTool() {
       setVoice(s.ttsVoice ?? DEFAULT_VOICE);
       if (typeof s.deckCooldownEvery === 'number') setCooldownEvery(Math.max(0, s.deckCooldownEvery));
       if (typeof s.deckCooldownSeconds === 'number') setCooldownSeconds(Math.max(0, s.deckCooldownSeconds));
+      if (typeof s.deckSentencePauseMs === 'number') setSentencePauseMs(clampSentencePauseMs(s.deckSentencePauseMs));
     });
     void isBrainAvailable().then((ok) => {
       setBrainReady(ok);
@@ -236,6 +322,7 @@ export function PresentationTool() {
     () => () => {
       buildAbortRef.current?.abort();
       exportAbortRef.current?.abort();
+      applyAbortRef.current?.abort();
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     },
     [],
@@ -336,6 +423,7 @@ export function PresentationTool() {
         voice,
         speed,
         ttsMode: splitMode,
+        sentencePauseMs,
         signal: ac.signal,
         governor,
         onProgress: setProg,
@@ -345,6 +433,10 @@ export function PresentationTool() {
       const url = URL.createObjectURL(result.audio);
       audioUrlRef.current = url;
       setAudioUrl(url);
+
+      // Remember exactly how this deck was voiced, so a later per-slide re-synth
+      // (the narration editor) matches its batching + pace.
+      synthParamsRef.current = { speed, mode: splitMode, sentencePauseMs };
 
       setBuild(result);
       setSlides(result.slides);
@@ -392,6 +484,13 @@ export function PresentationTool() {
     setCooldownSeconds(v);
     void patchSettings({ deckCooldownSeconds: v });
   }
+  /** Persist the sentence pause as the user edits it, clamped to the same
+   *  [0, MAX] range the synthesiser enforces so the UI and the audio agree. */
+  function updateSentencePause(n: number) {
+    const v = clampSentencePauseMs(n);
+    setSentencePauseMs(v);
+    void patchSettings({ deckSentencePauseMs: v });
+  }
 
   function cancelExport() {
     exportAbortRef.current?.abort();
@@ -414,6 +513,227 @@ export function PresentationTool() {
         return build ? { ...next, cues: buildSlideCues(next, build.transcript) } : next;
       }),
     );
+  }
+
+  // ── Manual timeline editing ──────────────────────────────────────────────
+  // The slide switch-times and the slide COUNT are the user's to control, layered
+  // over the audio-derived defaults. The audio is never touched — these change
+  // only WHEN a slide changes (setSlideEnd) and HOW MANY there are (add/remove).
+  // The deck total is the audio length; every edit keeps the deck a gapless
+  // partition of [0, total] (see slideTimeline), so preview + export follow for
+  // free.
+  const deckTotal = build?.durationSeconds ?? (slides.length ? slides[slides.length - 1].end : 0);
+
+  /** Set when the ACTIVE slide hands over to the next (its transition timestamp). */
+  function setActiveSlideEnd(seconds: number) {
+    setSlides((prev) => setSlideEnd(prev, activeIndex, seconds, deckTotal));
+  }
+  /** Insert a blank, silent slide after the active one, and select it. */
+  function addSlideAfterActive() {
+    setSlides((prev) => addSlideAfter(prev, activeIndex, deckTotal).slides);
+    setActiveIndex((i) => i + 1);
+  }
+  /** Remove the active slide (never the last one); keep the selection in range. */
+  function removeActiveSlide() {
+    setSlides((prev) => removeSlide(prev, activeIndex, deckTotal));
+    setActiveIndex((i) => Math.max(0, Math.min(i, slides.length - 2)));
+  }
+  // Restoring audio-synced timing is only meaningful while the deck still maps
+  // 1:1 to the built one — once a slide is added or removed there is no built
+  // counterpart to copy back from.
+  const canResetTimings = !!build && slides.length === build.slides.length;
+  function resetTimings() {
+    if (!build || slides.length !== build.slides.length) return;
+    setSlides((prev) =>
+      prev.map((s, i) => ({
+        ...s,
+        start: build.slides[i].start,
+        end: build.slides[i].end,
+        duration: build.slides[i].duration,
+      })),
+    );
+  }
+
+  /** Split the active slide into itself + one child per highlighted span of its
+   *  raw source text. The audio is untouched — children subdivide the parent's
+   *  on-screen window (see core/slideSplit). Content is written deterministically
+   *  from each span (instant, offline); any child can then be AI-refined via the
+   *  Refine control. Cues are recomputed for the new slides; the deck is
+   *  re-normalised so it stays a gapless partition. */
+  async function splitActiveSlide(spans: HighlightSpan[]) {
+    const parent = slides[activeIndex];
+    if (!parent || spans.length === 0 || splitProg) return;
+    const idx = Math.max(0, slides.indexOf(parent));
+
+    // 1) DETERMINISTIC children first — instant, and RENDER-SAFE. They take the
+    //    plain 'bullet-list' layout (title + bullets) rather than inheriting a
+    //    demanding parent layout like big-stat/process-flow, whose draw code can
+    //    throw on arbitrary fragment content and kill the render loop (the "play
+    //    stopped working after a split" bug). The AI may pick a better layout next.
+    const children = splitSlideByHighlights(
+      parent,
+      spans,
+      (text) => {
+        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        const strip = (l: string) => l.replace(/^[#>\-*\d.\s]+/, '').replace(/\*\*/g, '').trim();
+        const title = (strip(lines[0] ?? '') || 'New slide').slice(0, 80);
+        const bullets = lines.slice(1).map(strip).filter(Boolean).slice(0, 4);
+        return { title, headline: '', bullets, iconKeywords: [], layout: 'bullet-list' };
+      },
+      { transcript: build?.transcript },
+    );
+    const withCues = (arr: TimedSlide[]): TimedSlide[] =>
+      build
+        ? arr.map((s, i) => (i >= idx && i < idx + children.length ? { ...s, cues: buildSlideCues(s, build.transcript) } : s))
+        : arr;
+
+    let working = withCues(normalizeTimeline([...slides.slice(0, idx), ...children, ...slides.slice(idx + 1)], deckTotal));
+    setSlides(working);
+    setActiveIndex(idx + 1); // reveal the first new slide
+
+    // 2) AI PASS — the brain writes each new slide's title, headline, bullets and
+    //    layout from its span text (reusing refineSlide, the same writer the
+    //    Refine control uses). Deterministic result stands if there's no brain or
+    //    a slide fails; a fresh AbortController lets Cancel/unmount stop it.
+    const brain = useBrain && brainReady ? await getSharedBrain() : null;
+    if (!brain) return;
+    const n = children.length - 1; // the NEW slides (excluding the re-windowed parent)
+    if (n <= 0) return;
+    const ac = new AbortController();
+    splitAbortRef.current = ac;
+    setSplitProg({ current: 0, total: n });
+    const INSTRUCTION =
+      'Rewrite this into a clear presentation slide: a short punchy title, a one-line headline, and 2–4 concise bullet points capturing the key ideas. Stay faithful to the text.';
+    try {
+      for (let k = 0; k < n; k++) {
+        if (ac.signal.aborted) break;
+        setSplitProg({ current: k + 1, total: n });
+        const childIdx = idx + 1 + k;
+        const child = working[childIdx];
+        if (!child) continue;
+        try {
+          const { content } = await refineSlide(child, INSTRUCTION, brain, { signal: ac.signal });
+          const next: TimedSlide = {
+            ...child,
+            title: content.title,
+            headline: content.headline,
+            bullets: content.bullets,
+            iconKeywords: content.iconKeywords,
+            layout: content.layout,
+          };
+          const cued = build ? { ...next, cues: buildSlideCues(next, build.transcript) } : next;
+          working = working.map((s, i) => (i === childIdx ? cued : s));
+          setSlides(working);
+        } catch {
+          /* keep the deterministic slide for this one */
+        }
+      }
+    } finally {
+      setSplitProg(null);
+      splitAbortRef.current = null;
+    }
+  }
+
+  /** Re-voice the active slide from a narration edit, and re-time the WHOLE deck.
+   *  Runs the planner's targeted re-synth + reassembly through a fresh governor
+   *  (so it cools like a build), then swaps the result in atomically — a failure
+   *  or cancel leaves the current deck untouched. See narrationEdit.ts. */
+  async function applyNarration(edit: NarrationEdit) {
+    if (!build || !build.perSection?.length) return;
+    const idx = activeIndex; // capture: a slow apply must not retarget on slide switch
+    const ac = new AbortController();
+    applyAbortRef.current = ac;
+    setApplying(true);
+    setApplyProg(null);
+    setError(null);
+    const governor = new GenerationGovernor({
+      cooldownEvery,
+      cooldownMs: cooldownSeconds * 1000,
+      onChange: setGovernorSnap,
+    });
+    governorRef.current = governor;
+    try {
+      const result = await applyNarrationEdits({
+        perSection: build.perSection,
+        slides,
+        edits: new Map([[idx, edit]]),
+        provider: getSharedTtsProvider(),
+        // Voice rides on the build; speed + mode + sentence pause are what the deck
+        // was voiced with, so a re-voiced slide paces identically to its neighbours.
+        ttsOptions: {
+          voice: build.voice,
+          speed: synthParamsRef.current.speed,
+          mode: synthParamsRef.current.mode,
+          sentencePauseMs: synthParamsRef.current.sentencePauseMs,
+        },
+        governor,
+        signal: ac.signal,
+        onProgress: setApplyProg,
+      });
+      // Atomic swap of the whole downstream chain — audio, timings, transcript,
+      // cues, retained PCM — so nothing is left pointing at the pre-edit deck.
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      const url = URL.createObjectURL(result.audio);
+      audioUrlRef.current = url;
+      setAudioUrl(url);
+      setBuild((prev) =>
+        prev
+          ? {
+              ...prev,
+              slides: result.slides,
+              audio: result.audio,
+              audioBytes: result.audioBytes,
+              durationSeconds: result.durationSeconds,
+              transcript: result.transcript,
+              perSection: result.perSection,
+              alignment: result.alignment,
+            }
+          : prev,
+      );
+      setSlides(result.slides);
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError')) {
+        setError(`Couldn't update the narration: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      setApplying(false);
+      setApplyProg(null);
+      setGovernorSnap(null);
+      applyAbortRef.current = null;
+    }
+  }
+
+  /** Refine the active slide with the brain: apply the new CONTENT to the preview
+   *  immediately and return the new spoken script (which the editor queues for
+   *  Apply). Never throws — a failure, a missing brain, or a cancel just leaves
+   *  the slide as it was and returns null. */
+  async function refineActiveSlide(instruction: string): Promise<string | null> {
+    const idx = activeIndex;
+    const slide = slides[idx];
+    if (!slide || !(useBrain && brainReady)) return null;
+    try {
+      const brain = await getSharedBrain();
+      const { content, narration } = await refineSlide(slide, instruction, brain, {});
+      // Live-apply the on-screen content to THIS slide (by captured index, so a
+      // slow refine can't patch whichever slide the user selected meanwhile).
+      setSlides((prev) =>
+        prev.map((s, i) => {
+          if (i !== idx) return s;
+          const next = {
+            ...s,
+            title: content.title,
+            headline: content.headline,
+            bullets: content.bullets,
+            iconKeywords: content.iconKeywords,
+            layout: content.layout,
+          };
+          return build ? { ...next, cues: buildSlideCues(next, build.transcript) } : next;
+        }),
+      );
+      return narration;
+    } catch {
+      return null;
+    }
   }
 
   async function exportVideo() {
@@ -562,11 +882,22 @@ export function PresentationTool() {
 
   return (
     <div className="pg-panel">
-      <p className="pg-lede">
-        Turn a document into a <strong>narrated video presentation</strong>. Sections become slides, the on-device brain
-        writes each one, and the same Kokoro voice narrates it — then the slides are synced to the audio, to the
-        millisecond.
-      </p>
+      {/* First-run hero — the identity moment. Retires once a deck exists so the
+          studio owns the panel rather than repeating the pitch below itself. */}
+      {!build && (
+        <header className="pv-hero">
+          <span className="pv-hero-badge" aria-hidden>
+            <FilmIcon size={20} />
+          </span>
+          <div className="pv-hero-copy">
+            <h2 className="pv-hero-title">Presentation Studio</h2>
+            <p className="pv-hero-sub">
+              Turn a document into a <strong>narrated video</strong>. Sections become slides, the on-device brain writes
+              each one, and the same Kokoro voice narrates it — synced to the audio, to the millisecond.
+            </p>
+          </div>
+        </header>
+      )}
 
       {/* Once a deck exists the setup form is ~400px of scroll between the user
           and the studio. Collapse it to a one-line summary — and let them close
@@ -574,11 +905,15 @@ export function PresentationTool() {
           setting isn't a one-way trip back to the wall of inputs. */}
       {build && status === 'ready' && !setupOpen && (
         <button className="pv-setup-summary" onClick={() => setSetupOpen(true)}>
-          <span className="pv-setup-icon">📄</span>
+          <span className="pv-setup-icon">
+            <FileTextIcon size={16} />
+          </span>
           <span className="pv-setup-text">
             {fileName ?? 'Pasted text'} · {GRANULARITY.find((g) => g.id === granularity)?.label} · {voice}
           </span>
-          <span className="pv-setup-change">Change ▾</span>
+          <span className="pv-setup-change">
+            Change <ChevronDownIcon size={13} />
+          </span>
         </button>
       )}
 
@@ -644,7 +979,9 @@ export function PresentationTool() {
                     e.target.value = '';
                   }}
                 />
-                <div className="pg-drop-icon">🎬</div>
+                <div className="pg-drop-icon">
+                  <FilmIcon size={28} />
+                </div>
                 {fileName ? (
                   <>
                     <div className="pg-drop-main">{fileName}</div>
@@ -735,7 +1072,22 @@ export function PresentationTool() {
                   onChange={(e) => setSpeed(Number(e.target.value))}
                 />
               </label>
+              <label className="pg-ctl">
+                <span>Sentence pause · {sentencePauseMs === 0 ? 'off' : `${sentencePauseMs} ms`}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1000}
+                  step={10}
+                  value={sentencePauseMs}
+                  disabled={busy}
+                  onChange={(e) => updateSentencePause(Number(e.target.value))}
+                />
+              </label>
             </div>
+            <p className="pv-note">
+              A beat of silence after every sentence that ends with a period. 0 turns it off and speeds up synthesis.
+            </p>
           </section>
 
           {/* ── Advanced ───────────────────────────────────────────────────
@@ -749,7 +1101,9 @@ export function PresentationTool() {
               aria-expanded={advancedOpen}
               onClick={() => setAdvancedOpen((v) => !v)}
             >
-              <span className="pv-disclosure-caret">{advancedOpen ? '▾' : '▸'}</span>
+              <span className="pv-disclosure-caret">
+                {advancedOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+              </span>
               Advanced · narration batching
               {!advancedOpen && (
                 <span className="pv-disclosure-value">
@@ -778,7 +1132,7 @@ export function PresentationTool() {
               "every" to 0 to turn the automatic cooldown off (manual Pause stays). */}
           <section className="pv-step">
             <h4 className="pv-step-title">
-              🌡 Overheating guard
+              <ThermometerIcon size={14} /> Overheating guard
               <span className="pv-step-hint">Pause the build periodically so your machine can cool</span>
             </h4>
             <div className="pv-cooldown">
@@ -853,7 +1207,15 @@ export function PresentationTool() {
                   has no per-unit loop to hold, just its own cancel. */}
               {status === 'building' && (
                 <button className="btn ghost pv-pause" onClick={togglePause}>
-                  {governorSnap?.paused ? '▶ Resume' : '⏸ Pause'}
+                  {governorSnap?.paused ? (
+                    <>
+                      <PlayIcon size={14} /> Resume
+                    </>
+                  ) : (
+                    <>
+                      <PauseIcon size={14} /> Pause
+                    </>
+                  )}
                 </button>
               )}
             </div>
@@ -865,13 +1227,19 @@ export function PresentationTool() {
         <ProgressBar
           fraction={status === 'model' && modelPct != null ? modelPct / 100 : prog ? prog.fraction : null}
           message={
-            governorSnap?.status === 'cooling'
-              ? `❄ Cooling down · ${governorSnap.coolingSecondsLeft}s`
-              : governorSnap?.paused
-                ? '⏸ Paused'
-                : status === 'model'
-                  ? `Downloading the voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
-                  : (prog?.message ?? 'Starting…')
+            governorSnap?.status === 'cooling' ? (
+              <>
+                <SnowflakeIcon size={14} /> Cooling down · {governorSnap.coolingSecondsLeft}s
+              </>
+            ) : governorSnap?.paused ? (
+              <>
+                <PauseIcon size={14} /> Paused
+              </>
+            ) : status === 'model' ? (
+              `Downloading the voice model${modelPct != null ? ` · ${modelPct}%` : '…'} (one time)`
+            ) : (
+              (prog?.message ?? 'Starting…')
+            )
           }
           detail={
             governorSnap?.status === 'cooling'
@@ -889,7 +1257,7 @@ export function PresentationTool() {
           user is looking elsewhere. Silence would read as "still working". */}
       {error && (
         <div className="pg-error" role="alert">
-          ⚠ {error}
+          <WarningIcon size={16} /> {error}
         </div>
       )}
 
@@ -897,7 +1265,9 @@ export function PresentationTool() {
       {build && status === 'ready' && slides.length > 0 && (
         <div className="pv-studio">
           <div className="pg-result-head">
-            <span className="pg-result-title">✓ Deck ready</span>
+            <span className="pg-result-title">
+              <CheckCircleIcon size={15} /> Deck ready
+            </span>
             <span className="pg-result-meta">
               {slides.length} slides · {formatTimecode(build.durationSeconds).slice(3, 8)} · {fmtBytes(build.audioBytes)}
               {aiCount > 0 && ` · ${aiCount} AI-written`}
@@ -920,21 +1290,50 @@ export function PresentationTool() {
             </span>
           </div>
 
+          {/* AI generation progress after a split-from-highlights. The slides are
+              already on screen (deterministic); this shows the brain upgrading
+              each one, with a Cancel that leaves the deterministic slides. */}
+          {splitProg && (
+            <ProgressBar
+              fraction={splitProg.total ? splitProg.current / splitProg.total : null}
+              message={
+                <>
+                  <SparkleIcon size={14} /> Writing slide {splitProg.current} of {splitProg.total} with AI…
+                </>
+              }
+              detail="Generating slides from your highlights — each written from its own text."
+              action={
+                <button className="btn ghost pv-reset" onClick={() => splitAbortRef.current?.abort()}>
+                  Cancel
+                </button>
+              }
+            />
+          )}
+
           <DeckStage
             slides={slides}
             assets={assets}
             audioUrl={audioUrl}
             activeIndex={activeIndex}
             onActiveIndexChange={setActiveIndex}
+            onTimeChange={setPlayheadSeconds}
+            seekRequest={seekRequest}
           />
 
+          {/* On a wide panel the stage keeps its own column and everything that
+              acts ON it — the Design entry, the panel switcher and the open
+              panel — shares the inspector column beside it. On a narrow panel
+              this is just a vertical stack (see .pv-inspector / the min-width
+              grid in app.css). The Design modal is position:fixed, so it is out
+              of flow and never a grid item. */}
+          <div className="pv-inspector">
           {/* The primary way in to every visual decision. Sits directly under
               the stage so "I don't like how that looks" has one obvious next
               click, rather than a hunt through two panels of controls. It is
               deliberately NOT one of the tabs below: those swap what you're
               looking at, this opens a modal over it. */}
           <button className="btn block pv-design-open" onClick={() => setDesignOpen(true)}>
-            🎨 Design — templates, colours &amp; motion
+            <PencilIcon size={16} /> Edit slide — text, design &amp; motion
           </button>
 
           {designOpen && slides[activeIndex] && (
@@ -944,11 +1343,46 @@ export function PresentationTool() {
               icons={assets.icons}
               logo={assets.logo}
               onClose={() => setDesignOpen(false)}
-              onApply={(nextTheme, overrides) => {
+              // Bridge to the spoken script: the editor's Content tab links here,
+              // where a text change is re-voiced (TTS) and the deck realigned.
+              onEditNarration={() => {
+                setDesignOpen(false);
+                setStudioTab('narration');
+              }}
+              onApply={(nextTheme, overrides, content) => {
                 setTheme(nextTheme);
-                patchSlide({ overrides });
+                // patchSlide re-choreographs, so edited bullets get fresh cues.
+                patchSlide({ overrides, ...(content ?? {}) });
                 setDesignOpen(false);
               }}
+              // Split is structural (reshapes the deck), so it closes the editor
+              // then splices the new child slides in.
+              onSplit={(spans) => {
+                setDesignOpen(false);
+                splitActiveSlide(spans);
+              }}
+              // The SAME narration editor, embedded as the editor's Audio tab so
+              // one editor covers content + audio + design. Re-uses the exact
+              // wiring the studio Narration tab uses (TTS re-voice + deck realign).
+              narrationPanel={
+                build ? (
+                  <NarrationEditor
+                    slide={slides[activeIndex]}
+                    transcript={build.transcript}
+                    playheadSeconds={playheadSeconds}
+                    brainReady={useBrain && brainReady}
+                    applying={applying}
+                    progress={applyProg}
+                    governorSnap={governorSnap}
+                    canReapply={(build.perSection?.length ?? 0) > 0}
+                    onSeek={seekTo}
+                    onApply={(edit) => void applyNarration(edit)}
+                    onCancel={() => applyAbortRef.current?.abort()}
+                    onPauseToggle={togglePause}
+                    onRefine={refineActiveSlide}
+                  />
+                ) : undefined
+              }
             />
           )}
 
@@ -958,15 +1392,24 @@ export function PresentationTool() {
               inputs. As tabs they're peers: one click either way, and only one
               panel's controls are ever on screen. Export leads because it is
               the terminal action. */}
-          <Tabs
-            className="pg-seg pv-studio-tabs"
-            idPrefix="pv-studio"
-            label="Studio panel"
-            options={STUDIO_TABS}
-            value={studioTab}
-            onChange={setStudioTab}
-            disabled={exporting}
-          />
+          {/* A FULL-WIDTH sticky bar wrapping the compact segmented pill. The bar
+              is what masks the column while scrolling; the pill alone is
+              inline-flex, so a sticky background on it would only cover its own
+              width and the Export button below would bleed through beside it. */}
+          <div className="pv-tabbar">
+            <Tabs
+              className="pg-seg pv-studio-tabs"
+              idPrefix="pv-studio"
+              label="Studio panel"
+              options={STUDIO_TABS}
+              value={studioTab}
+              onChange={setStudioTab}
+              // Lock the panel switcher while an export OR a narration re-synth is
+              // running — both own the deck and a mid-flight tab change would strand
+              // their progress UI.
+              disabled={exporting || applying}
+            />
+          </div>
 
           {studioTab === 'export' && (
             <div
@@ -989,39 +1432,39 @@ export function PresentationTool() {
               ) : (
                 <>
                   <button className="btn block pg-generate" onClick={() => void exportVideo()}>
-                    🎬 Export narrated video
+                    <FilmIcon size={16} /> Export narrated video
                   </button>
                   <div className="pg-result-actions">
                     <button className="btn ghost pg-download" onClick={() => void download('mp3')}>
-                      ⬇ MP3
+                      <DownloadIcon size={15} /> MP3
                     </button>
                     <button
                       className="btn ghost pg-download"
                       onClick={() => void download('transcript')}
                       title="Word timeline synced to slides: every segment tagged with the slide on screen, plus the slide chapter list"
                     >
-                      ⬇ Transcript
+                      <DownloadIcon size={15} /> Transcript
                     </button>
                     <button
                       className="btn ghost pg-download"
                       onClick={() => void download('chapters')}
                       title="WebVTT chapter track — drop beside the MP4 for a clickable “jump to slide” seek bar"
                     >
-                      ⬇ Chapters (VTT)
+                      <DownloadIcon size={15} /> Chapters (VTT)
                     </button>
                     <button
                       className="btn ghost pg-download"
                       onClick={() => void download('deck')}
                       title="Curated timeline: one entry per slide with its timings"
                     >
-                      ⬇ Deck JSON
+                      <DownloadIcon size={15} /> Deck JSON
                     </button>
                     <button
                       className="btn ghost pg-download"
                       onClick={() => void download('full')}
                       title="Everything: every slide field verbatim, plus the theme, sections, transcript and resolved icons"
                     >
-                      ⬇ Full slides JSON
+                      <DownloadIcon size={15} /> Full slides JSON
                     </button>
                   </div>
                 </>
@@ -1033,9 +1476,51 @@ export function PresentationTool() {
               Splitting them this way means neither surface repeats the other. */}
           {studioTab === 'slide' && slides[activeIndex] && (
             <div id={tabPanelId('pv-studio', 'slide')} role="tabpanel" aria-labelledby="pv-studio-tab-slide">
-              <SlideEditor slide={slides[activeIndex]} onChange={patchSlide} />
+              <SlideEditor
+                slide={slides[activeIndex]}
+                onChange={patchSlide}
+                slideCount={slides.length}
+                deckTotal={deckTotal}
+                onSetEnd={setActiveSlideEnd}
+                onAddAfter={addSlideAfterActive}
+                onRemove={removeActiveSlide}
+                onResetTimings={resetTimings}
+                canResetTimings={canResetTimings}
+                onSplit={splitActiveSlide}
+              />
             </div>
           )}
+
+          {/* Narration — what each slide SAYS, with a scrollable outline to jump
+              anywhere in the deck. The editor re-voices one slide and re-times the
+              rest on Apply; the outline is how you reach slide 137 of a booklet
+              without scrubbing the strip. */}
+          {studioTab === 'narration' && slides[activeIndex] && build && !designOpen && (
+            <div
+              className="pv-narration-panel"
+              id={tabPanelId('pv-studio', 'narration')}
+              role="tabpanel"
+              aria-labelledby="pv-studio-tab-narration"
+            >
+              <NarrationEditor
+                slide={slides[activeIndex]}
+                transcript={build.transcript}
+                playheadSeconds={playheadSeconds}
+                brainReady={useBrain && brainReady}
+                applying={applying}
+                progress={applyProg}
+                governorSnap={governorSnap}
+                canReapply={(build.perSection?.length ?? 0) > 0}
+                onSeek={seekTo}
+                onApply={(edit) => void applyNarration(edit)}
+                onCancel={() => applyAbortRef.current?.abort()}
+                onPauseToggle={togglePause}
+                onRefine={refineActiveSlide}
+              />
+              <DocumentOutline slides={slides} activeIndex={activeIndex} onSelect={setActiveIndex} />
+            </div>
+          )}
+          </div>
         </div>
       )}
     </div>

@@ -89,6 +89,11 @@ export interface Settings {
   deckCooldownEvery?: number;
   /** How long each cooldown lasts, seconds. Default 45. */
   deckCooldownSeconds?: number;
+  /** Presentation narration — silence (ms) inserted after each spoken sentence, a
+   *  pacing beat between sentences. Default {@link DEFAULT_SENTENCE_PAUSE_MS} (1000ms,
+   *  a full second); 0 turns it off (and speeds up synthesis). See
+   *  ttsBatch.sentencePauseMs. */
+  deckSentencePauseMs?: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
