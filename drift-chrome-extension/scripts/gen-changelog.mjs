@@ -25,12 +25,31 @@ const md = readFileSync(CHANGELOG, 'utf8');
 const pkgVersion = JSON.parse(readFileSync(PKG, 'utf8')).version;
 
 const entries = parseChangelog(md);
-const problems = validateChangelog(entries, pkgVersion);
-if (problems.length) {
-  console.error('✗ CHANGELOG.md is not release-ready:\n');
-  for (const p of problems) console.error(`  • ${p}`);
-  console.error(`\nFix ${CHANGELOG} and re-run \`bun run gen:changelog\`.`);
-  process.exit(1);
+const { fatal, warnings } = validateChangelog(entries, pkgVersion);
+
+// The store/publish build (DRIFT_STORE_BUILD=1, set by `npm run zip`) produces
+// the artifact that auto-ships to the Chrome Web Store on EVERY push to main. It
+// must be UNBREAKABLE: the store rejects re-uploading an existing version, so a
+// skipped publish means the next one has more catching up to do and users stall
+// on an old build. A changelog problem is never worth that — here we degrade
+// every problem to a warning and fall back to the latest authored notes (or an
+// empty list, worst case). A normal dev/CI build stays STRICT so genuine
+// authoring bugs surface before they ever reach main.
+const LENIENT = process.env.DRIFT_STORE_BUILD === '1';
+
+// Non-blocking drift (version out of sync) — always just a warning.
+for (const w of warnings) console.warn(`::warning::changelog: ${w}`);
+
+if (fatal.length) {
+  if (LENIENT) {
+    console.warn('::warning::CHANGELOG.md is not release-ready — shipping latest authored notes anyway (store build):');
+    for (const p of fatal) console.warn(`::warning::changelog: ${p}`);
+  } else {
+    console.error('✗ CHANGELOG.md is not release-ready:\n');
+    for (const p of fatal) console.error(`  • ${p}`);
+    console.error(`\nFix ${CHANGELOG} and re-run \`bun run gen:changelog\`.`);
+    process.exit(1);
+  }
 }
 
 const body = entries

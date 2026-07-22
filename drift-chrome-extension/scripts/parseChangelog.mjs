@@ -64,43 +64,65 @@ export function compareVersions(a, b) {
   return 0;
 }
 
+/** major.minor of a version string ("0.1.14" → "0.1"). */
+export const majorMinor = (v) => String(v).split('.').slice(0, 2).join('.');
+
 /**
- * Validate parsed entries against the shipping version. Returns an array of
- * human-readable problems — EMPTY means the changelog is release-ready. The build
- * treats any problem as fatal, which is what makes the shipped notes bulletproof.
+ * Validate parsed entries against the shipping version. Returns two buckets:
+ *
+ *   - `fatal`    — the changelog is structurally broken (no entries, an entry
+ *                  with no highlights, out-of-order versions, a bad date). These
+ *                  are authoring bugs; a normal build hard-fails on them.
+ *   - `warnings` — non-blocking drift, chiefly a top-entry version that doesn't
+ *                  match package.json on major.minor. NEVER fatal: the release
+ *                  falls back to shipping the latest authored notes.
+ *
+ * Both empty ⇒ the changelog is clean. The store/publish build additionally
+ * downgrades `fatal` to warnings (see gen-changelog.mjs) so an auto-publish can
+ * never be blocked by the notes — the version that ships must always advance.
  * @param {ReturnType<typeof parseChangelog>} entries
  * @param {string} pkgVersion
+ * @returns {{ fatal: string[], warnings: string[] }}
  */
 export function validateChangelog(entries, pkgVersion) {
-  const problems = [];
+  const fatal = [];
+  const warnings = [];
   if (entries.length === 0) {
-    problems.push('CHANGELOG.md has no release entries (expected "## [x.y.z] - date").');
-    return problems;
+    fatal.push('CHANGELOG.md has no release entries (expected "## [x.y.z] - date").');
+    return { fatal, warnings };
   }
 
   // Newest-first + strictly decreasing + unique.
   for (let i = 1; i < entries.length; i++) {
     const cmp = compareVersions(entries[i - 1].version, entries[i].version);
-    if (cmp === 0) problems.push(`Duplicate version "${entries[i].version}".`);
+    if (cmp === 0) fatal.push(`Duplicate version "${entries[i].version}".`);
     else if (cmp < 0)
-      problems.push(
+      fatal.push(
         `Versions must be newest-first: "${entries[i - 1].version}" precedes the newer "${entries[i].version}".`,
       );
   }
 
   for (const e of entries) {
-    if (e.highlights.length === 0) problems.push(`Version "${e.version}" has no "-" highlights.`);
+    if (e.highlights.length === 0) fatal.push(`Version "${e.version}" has no "-" highlights.`);
     if (e.date && !/^\d{4}-\d{2}-\d{2}/.test(e.date))
-      problems.push(`Version "${e.version}" date "${e.date}" is not YYYY-MM-DD.`);
+      fatal.push(`Version "${e.version}" date "${e.date}" is not YYYY-MM-DD.`);
   }
 
-  // The core guarantee: the top of the log IS the build being shipped.
-  if (compareVersions(entries[0].version, pkgVersion) !== 0) {
-    problems.push(
-      `Top CHANGELOG version "${entries[0].version}" must equal package.json version "${pkgVersion}". ` +
-        `Add a "## [${pkgVersion}] - <date>" entry (or fix the version bump).`,
+  // Version sync — a WARNING, never fatal. The publish workflow stamps the PATCH
+  // from the monotonic GitHub run number (version = <major>.<minor>.<run_number>)
+  // so every push ships a unique, ever-increasing version the Web Store accepts;
+  // that patch is a build counter, never authored into the changelog. So we
+  // compare only major.minor (a patch-only diff is the normal case and stays
+  // silent). If even major.minor drifts, we DON'T block the release — we ship the
+  // latest authored notes and flag it, because a broken auto-publish (users stop
+  // getting updates) is far worse than slightly stale "What's new" copy.
+  if (majorMinor(entries[0].version) !== majorMinor(pkgVersion)) {
+    warnings.push(
+      `Top CHANGELOG version "${entries[0].version}" does not match package.json "${pkgVersion}" on major.minor. ` +
+        `Shipping the latest authored notes ("${entries[0].version}") anyway — ` +
+        `add a "## [${majorMinor(pkgVersion)}.0] - <date>" entry to sync them.`,
     );
   }
 
-  return problems;
+  return { fatal, warnings };
 }

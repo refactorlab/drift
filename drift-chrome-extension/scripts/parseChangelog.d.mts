@@ -14,5 +14,15 @@ export function parseChangelog(md: string): ChangelogEntry[];
 /** Numeric-segment version comparator (<0, 0, >0). */
 export function compareVersions(a: string, b: string): number;
 
-/** Return human-readable release-readiness problems; empty means OK. */
-export function validateChangelog(entries: ChangelogEntry[], pkgVersion: string): string[];
+/** major.minor of a version string ("0.1.14" → "0.1"). */
+export function majorMinor(v: string): string;
+
+/**
+ * Release-readiness check. `fatal` = structural authoring bugs (empty for a
+ * clean changelog; a normal build hard-fails on any). `warnings` = non-blocking
+ * drift (chiefly a top-entry version that mismatches package.json on major.minor).
+ */
+export function validateChangelog(
+  entries: ChangelogEntry[],
+  pkgVersion: string,
+): { fatal: string[]; warnings: string[] };

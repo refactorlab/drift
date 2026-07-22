@@ -24,6 +24,13 @@ Rules the build enforces (`bun run gen:changelog`):
 
 <!-- Add new releases directly below this line, newest at the top. -->
 
+## [0.1.14] - 2026-07-22
+### Presentation authoring suite — reshape and re-voice any deck after you generate it
+- Edit a generated deck: document outline, manual slide splitting, and gapless slide-transition timing you control.
+- Rewrite narration inline, then re-voice or re-time a single slide losslessly — no full rebuild.
+- New slide layouts (logo, split-column) and smarter bullet handling for dense sections.
+- A "What's new" panel and update banner surface each release's highlights right in the side panel.
+
 ## [0.1.0] - 2026-07-22
 ### Meet Andy — your AI PR-review assistant
 - Chat with Andy in a side panel on any GitHub pull request.

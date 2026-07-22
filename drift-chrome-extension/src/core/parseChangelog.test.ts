@@ -52,26 +52,36 @@ describe('parseChangelog', () => {
 describe('validateChangelog (the build guard)', () => {
   const ok = parseChangelog(SAMPLE);
 
-  it('passes when the top version matches package.json', () => {
-    expect(validateChangelog(ok, '0.2.0')).toEqual([]);
+  it('is clean when the top version matches package.json', () => {
+    expect(validateChangelog(ok, '0.2.0')).toEqual({ fatal: [], warnings: [] });
   });
 
-  it('fails when the top version does not match the shipping version', () => {
-    const problems = validateChangelog(ok, '0.3.0');
-    expect(problems.join(' ')).toMatch(/must equal package\.json version "0\.3\.0"/);
+  it('stays clean when only the patch differs — CI stamps it from the run number', () => {
+    // The publish workflow overwrites the patch with the monotonic run number
+    // (0.2.<run_number>); the changelog is keyed on the human major.minor, so a
+    // patch-only difference is the normal publish case and must not even warn.
+    expect(validateChangelog(ok, '0.2.14')).toEqual({ fatal: [], warnings: [] });
   });
 
-  it('fails on out-of-order (not newest-first) versions', () => {
+  it('WARNS but never fails when major.minor drifts — the auto-publish must not break', () => {
+    const { fatal, warnings } = validateChangelog(ok, '0.3.0');
+    expect(fatal).toEqual([]);
+    expect(warnings.join(' ')).toMatch(/does not match package\.json "0\.3\.0"/);
+    // And it tells the operator we fall back to the latest authored notes.
+    expect(warnings.join(' ')).toMatch(/Shipping the latest authored notes/);
+  });
+
+  it('fails (fatal) on out-of-order (not newest-first) versions', () => {
     const bad = parseChangelog('## [0.1.0]\n- a\n## [0.2.0]\n- b\n');
-    expect(validateChangelog(bad, '0.1.0').join(' ')).toMatch(/newest-first/);
+    expect(validateChangelog(bad, '0.1.0').fatal.join(' ')).toMatch(/newest-first/);
   });
 
-  it('fails on a release with no highlights', () => {
+  it('fails (fatal) on a release with no highlights', () => {
     const bad = parseChangelog('## [0.1.0] - 2026-07-22\n### Title only\n');
-    expect(validateChangelog(bad, '0.1.0').join(' ')).toMatch(/no "-" highlights/);
+    expect(validateChangelog(bad, '0.1.0').fatal.join(' ')).toMatch(/no "-" highlights/);
   });
 
-  it('fails on an empty changelog', () => {
-    expect(validateChangelog(parseChangelog('# Changelog\n'), '0.1.0').join(' ')).toMatch(/no release entries/);
+  it('fails (fatal) on an empty changelog', () => {
+    expect(validateChangelog(parseChangelog('# Changelog\n'), '0.1.0').fatal.join(' ')).toMatch(/no release entries/);
   });
 });

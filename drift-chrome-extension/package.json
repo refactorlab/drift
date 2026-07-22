@@ -1,7 +1,7 @@
 {
   "name": "drift-chrome-extension",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.14",
   "type": "module",
   "description": "Andy — an AI PR-review assistant that opens in a Chrome side panel on any GitHub pull request, with the PR's scan context attached, so you can chat about the change.",
   "scripts": {
