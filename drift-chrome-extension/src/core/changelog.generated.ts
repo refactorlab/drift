@@ -6,6 +6,17 @@ import type { ReleaseNote } from './changelog';
 /** Release notes, newest-first, baked in at build time. */
 export const GENERATED_CHANGELOG: ReleaseNote[] = [
   {
+    version: "0.1.14",
+    date: "2026-07-22",
+    title: "Presentation authoring suite — reshape and re-voice any deck after you generate it",
+    highlights: [
+      "Edit a generated deck: document outline, manual slide splitting, and gapless slide-transition timing you control.",
+      "Rewrite narration inline, then re-voice or re-time a single slide losslessly — no full rebuild.",
+      "New slide layouts (logo, split-column) and smarter bullet handling for dense sections.",
+      "A \"What's new\" panel and update banner surface each release's highlights right in the side panel.",
+    ],
+  },
+  {
     version: "0.1.0",
     date: "2026-07-22",
     title: "Meet Andy — your AI PR-review assistant",
