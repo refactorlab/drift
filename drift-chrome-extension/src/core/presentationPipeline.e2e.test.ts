@@ -21,9 +21,30 @@
 // Fixtures are DISCOVERED, not listed, so a new document dropped in __fixtures__
 // is covered automatically — the suite cannot silently fall behind the corpus.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// Fake the tiktoken BPE. The real cl100k tokenizer (chatContext → js-tiktoken)
+// costs ~100ms to initialise plus ~3ms per call, and the sectioner/batcher call
+// it many times per build — none of which probes anything this file asserts: the
+// timing/alignment invariants are relative to whatever counts the tokenizer
+// returns. So approximate ~4 chars/token (cl100k's real ratio) so section and
+// batch counts stay realistic, but make counting O(1). Only `.length` of the
+// encoded array is ever read on the build path; `decode` (truncateToTokens) is
+// brain-prompt-only and this file loads no brain, so its fidelity is irrelevant.
+vi.mock('js-tiktoken/ranks/cl100k_base', () => ({ default: [] }));
+vi.mock('js-tiktoken/lite', () => ({
+  Tiktoken: class {
+    encode(s?: string): number[] {
+      return new Array(Math.ceil((s?.length ?? 0) / 4)).fill(0);
+    }
+    decode(tokens: number[]): string {
+      return ' '.repeat(tokens.length);
+    }
+  },
+}));
+
 import { buildPresentation, type PresentationBuild } from './buildPresentation';
 import { IconLibrary, type FetchLike } from './slideIcons';
 import { encodeWavFromFloat32, KOKORO_SAMPLE_RATE } from './wav';
