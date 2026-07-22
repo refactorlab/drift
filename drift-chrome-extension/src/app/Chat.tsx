@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { APP_NAME } from '../config';
 import { patchSettings, type Settings } from '../state/settings';
+import { type UpdateStatus } from '../state/updateStatus';
+import { UpdateBanner } from './UpdateBanner';
 import { usePrContext } from '../state/prContext';
 import { FileModal } from './FileModal';
 import { FileIcon } from './FileIcon';
@@ -47,16 +49,20 @@ type BrainState = 'checking' | 'unsupported' | 'needs-download' | 'needs-setup' 
 // the in-browser LLM brain (Qwen via WebLLM) — tokens stream into a live bubble.
 export function Chat({
   settings,
+  updateStatus,
   onOpenSettings,
   onOpenContext,
   onOpenPipeline,
   onOpenPlayground,
+  onOpenWhatsNew,
 }: {
   settings: Settings;
+  updateStatus?: UpdateStatus;
   onOpenSettings: () => void;
   onOpenContext: () => void;
   onOpenPipeline: () => void;
   onOpenPlayground: () => void;
+  onOpenWhatsNew?: () => void;
 }) {
   // The conversation is bound to a PR url so persistence is always atomic.
   const [chat, setChat] = useState<{ url: string | null; messages: ChatMessage[] }>({
@@ -794,6 +800,8 @@ export function Chat({
           ⚙
         </button>
       </header>
+
+      {updateStatus && <UpdateBanner status={updateStatus} onOpenWhatsNew={() => onOpenWhatsNew?.()} />}
 
       {toolState.pr && (
         <div className="pr-chip">

@@ -38,6 +38,18 @@ describe('sanitizeForTts — SSOT parity with the action', () => {
   it("keeps apostrophes and commas for natural prosody", () => {
     expect(sanitizeForTts("don't break, please.")).toBe("don't break, please.");
   });
+
+  it("folds typographic apostrophes to ASCII so contractions stay one token", () => {
+    // U+2019 RIGHT SINGLE QUOTATION MARK — what LLM narration and macOS
+    // smart-quotes substitution emit. Must NOT split "don't" into "don t".
+    expect(sanitizeForTts('don’t break, you’re fine.')).toBe("don't break, you're fine.");
+    // The other apostrophe-family codepoints normalise the same way.
+    expect(sanitizeForTts('isn‘t')).toBe("isn't"); // U+2018 LEFT SINGLE QUOTATION MARK
+    expect(sanitizeForTts('canʼt')).toBe("can't"); // U+02BC MODIFIER LETTER APOSTROPHE
+    expect(sanitizeForTts('won＇t')).toBe("won't"); // U+FF07 FULLWIDTH APOSTROPHE
+    // Contractions that would become WRONG words if the apostrophe were dropped.
+    expect(sanitizeForTts('he’ll go and we’ll wait.')).toBe("he'll go and we'll wait.");
+  });
 });
 
 describe('capSentences — no chunk overruns the cap', () => {

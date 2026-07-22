@@ -19,7 +19,7 @@
 // The pure helpers (spring, activeSlideAt, wrapLines) are unit-tested; the
 // drawing itself is verified by eye in the preview.
 
-import type { Slide, TransitionType } from './presentation';
+import { MAX_BULLETS, type Slide, type TransitionType } from './presentation';
 import type { DeckTheme } from './slideTheme';
 import { resolveSlideStyle } from './slideTheme';
 import { formatTimecode, type SectionTiming } from './slideTiming';
@@ -706,24 +706,72 @@ function drawIcon(
   ctx.restore();
 }
 
+/** Margin from the stage edge for the named anchors. */
+export const LOGO_PAD = 72;
+/** Base sizes at scale 1 — image box height and text cap size, in stage px. */
+export const LOGO_BASE_IMAGE_H = 48;
+export const LOGO_BASE_TEXT_PX = 15;
+
+/**
+ * Place a logo box of natural size `w`×`h` (already scaled) on the 1280×720
+ * stage, returning its top-left corner. Pure and shared: the renderer draws
+ * through it, and the design modal's drag overlay measures through it, so the
+ * grab box and the exported frame can never disagree.
+ *
+ * For `'custom'`, {@link DeckTheme.logoCustom} is the box CENTRE — converted to
+ * top-left here and clamped so the whole box stays on stage regardless of size.
+ */
+export function logoBox(
+  theme: DeckTheme,
+  w: number,
+  h: number,
+): { x: number; y: number; w: number; h: number } {
+  const pos = theme.logoPosition;
+  if (pos === 'custom') {
+    const c = theme.logoCustom ?? { x: 0.5, y: 0.1 };
+    const x = clamp(c.x * STAGE_WIDTH - w / 2, 0, Math.max(0, STAGE_WIDTH - w));
+    const y = clamp(c.y * STAGE_HEIGHT - h / 2, 0, Math.max(0, STAGE_HEIGHT - h));
+    return { x, y, w, h };
+  }
+  const x = pos.endsWith('left')
+    ? LOGO_PAD
+    : pos.endsWith('right')
+      ? STAGE_WIDTH - LOGO_PAD - w
+      : (STAGE_WIDTH - w) / 2;
+  const y = pos.startsWith('top')
+    ? LOGO_PAD
+    : pos.startsWith('bottom')
+      ? STAGE_HEIGHT - LOGO_PAD - h
+      : (STAGE_HEIGHT - h) / 2;
+  return { x, y, w, h };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
 function drawLogo(ctx: CanvasRenderingContext2D, theme: DeckTheme, assets: RenderAssets, kit: StyleKit): void {
-  const pad = 72;
-  const right = theme.logoPosition.endsWith('right');
-  const bottom = theme.logoPosition.startsWith('bottom');
+  const scale = theme.logoScale ?? 1;
 
   if (assets.logo) {
-    const h = 48;
+    const h = LOGO_BASE_IMAGE_H * scale;
     const w = (assets.logo.width / Math.max(1, assets.logo.height)) * h;
-    ctx.drawImage(assets.logo, right ? STAGE_WIDTH - pad - w : pad, bottom ? STAGE_HEIGHT - pad - h : pad, w, h);
+    const box = logoBox(theme, w, h);
+    ctx.drawImage(assets.logo, box.x, box.y, box.w, box.h);
     return;
   }
   if (!theme.logoText) return;
   ctx.save();
+  const fontPx = LOGO_BASE_TEXT_PX * scale;
+  ctx.font = kit.font('label', fontPx);
+  const w = ctx.measureText(theme.logoText).width;
+  // Draw from the top-left of the placed box so text and image share one anchor
+  // model (align/baseline tricks would diverge from logoBox on the new anchors).
+  const box = logoBox(theme, w, fontPx);
   ctx.fillStyle = withAlpha(theme.foreground, 0.75);
-  ctx.font = kit.font('label', 15);
-  ctx.textAlign = right ? 'right' : 'left';
-  ctx.textBaseline = bottom ? 'bottom' : 'top';
-  ctx.fillText(theme.logoText, right ? STAGE_WIDTH - pad : pad, bottom ? STAGE_HEIGHT - pad : pad);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(theme.logoText, box.x, box.y);
   ctx.restore();
 }
 
@@ -796,6 +844,193 @@ function entering(a: LayoutArgs, key: string, n: number, dy: number, paint: (p: 
 
 const CONTENT_LEFT = 88;
 
+// ── The no-drop guarantee: every point has a STATIC place ────────────────────
+//
+// A slide's layout is chosen from its content SHAPE, and diversifyLayouts shuffles
+// layouts WITHIN a shape family for variety — so a multi-point `detail` slide can
+// land on minimal-hero, a `stat` on big-stat. Every layout now RESERVES a place
+// for each of its points (up to MAX_RENDERED_BULLETS) and shrinks its type and
+// grows its grid to fit them (see fitFont / arrangeGrid / drawFittedList), so no
+// point is dropped and none overflows — the points are all on screen at the end,
+// each still revealed on its own narration cue. This replaced an earlier scheme
+// that CYCLED a single placement through its points one at a time; static fit
+// shows the whole slide at once, which is what a dense `items` slide wants.
+
+/** The renderer shows at most this many bullets on one slide — the SAME cap the
+ *  content pipeline clips to (presentation.MAX_BULLETS). */
+const MAX_RENDERED_BULLETS = MAX_BULLETS;
+
+// ── Responsive static fit ────────────────────────────────────────────────────
+//
+// "Show every point at once" (up to MAX_BULLETS) needs two things the layouts
+// never had: an ARRANGEMENT that grows with the count — a 12-item grid is not a
+// 4-item grid with smaller cells — and a FONT that shrinks to keep that
+// arrangement legible. Both live here so the layouts share one fit policy rather
+// than each inventing its own, the same economy argument as the StyleKit.
+//
+// The static positions are still REVEALED per narration cue (see `entering`): a
+// bullet has a reserved slot from frame one but only fades in when its words are
+// spoken, so "see everything at once" (the final frame) and "never before its
+// cue" (during playback) are both true. Overflow is impossible by construction —
+// a cell's font is chosen so its text fits the cell.
+
+/** A cell's box within the stage, in reading order. */
+interface Cell {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface GridArrangement {
+  cols: number;
+  rows: number;
+  cells: Cell[];
+}
+
+/** Lay `count` cells out row-major inside `band`, `cols` wide with `gap` between.
+ *  A short final row is CENTRED so a 10-of-12 grid doesn't strand a lopsided gap
+ *  on the right — the difference between "designed" and "ran out of items". */
+function arrangeGrid(
+  count: number,
+  band: { x: number; y: number; w: number; h: number },
+  cols: number,
+  gap: number,
+): GridArrangement {
+  const n = Math.max(1, count);
+  const c = Math.max(1, Math.min(cols, n));
+  const rows = Math.ceil(n / c);
+  const cellW = (band.w - gap * (c - 1)) / c;
+  const cellH = (band.h - gap * (rows - 1)) / rows;
+  const cells: Cell[] = [];
+  for (let i = 0; i < n; i++) {
+    const row = Math.floor(i / c);
+    const col = i - c * row;
+    const inRow = row === rows - 1 ? n - c * row : c;
+    const rowW = cellW * inRow + gap * (inRow - 1);
+    const x0 = band.x + (band.w - rowW) / 2;
+    cells.push({ x: x0 + col * (cellW + gap), y: band.y + row * (cellH + gap), w: cellW, h: cellH });
+  }
+  return { cols: c, rows, cells };
+}
+
+/** The result of a fit: the largest legible font for a cell, and how many wrapped
+ *  lines that font is allowed before `drawWrapped` elides with `…`. */
+interface FontFit {
+  font: number;
+  lineH: number;
+  maxLines: number;
+}
+
+/**
+ * The shrink-to-fit the renderer was missing. Picks the LARGEST size in `ramp`
+ * (tried high→low) at which EVERY one of `texts` wraps into a line count that
+ * fits `cellH`, within `cellW`. One size for the whole set on purpose: a uniform
+ * type scale is what makes a dense grid read as designed rather than as a ransom
+ * note. Falls back to the smallest ramp size (with its own line budget) when even
+ * that overflows — `drawWrapped` then elides, so content is signalled, never
+ * silently dropped.
+ *
+ * `hardMaxLines` caps lines regardless of height (a caption that wraps to eight
+ * lines is a paragraph, not a caption); the height budget usually bites first.
+ */
+function fitFont(
+  ctx: CanvasRenderingContext2D,
+  kit: StyleKit,
+  role: 'title' | 'headline' | 'body' | 'label' | 'badge',
+  texts: string[],
+  cellW: number,
+  cellH: number,
+  hardMaxLines: number,
+  ramp: number[],
+  lineK = 1.32,
+): FontFit {
+  const nonEmpty = texts.filter((t) => t && t.trim());
+  const sorted = [...ramp].sort((a, b) => b - a);
+  for (const size of sorted) {
+    const lineH = Math.round(size * lineK);
+    // At least ONE line must fit the cell's HEIGHT, or this size is too tall
+    // regardless of width — reject it rather than clamp maxLines to a line that
+    // overflows the cell (which is what let a stacked list overlap).
+    const maxLines = Math.min(hardMaxLines, Math.floor(cellH / lineH));
+    if (maxLines < 1) continue;
+    ctx.font = kit.font(role, size);
+    const fits = nonEmpty.every(
+      (t) => wrapLines(t, cellW, (s) => ctx.measureText(s).width).length <= maxLines,
+    );
+    if (fits) return { font: size, lineH, maxLines };
+  }
+  // Nothing fit even the smallest size — the box is genuinely too small. Return
+  // the smallest at one line; callers that can (drawFittedList) fall back to
+  // cycling, and drawWrapped elides, so this is signalled, never silently dropped.
+  const min = sorted[sorted.length - 1];
+  return { font: min, lineH: Math.round(min * lineK), maxLines: 1 };
+}
+
+/**
+ * Render `indices` (into slide.bullets) as a fitted vertical list inside `box` —
+ * one row each, centred in its row, revealed on its own cue.
+ *
+ * A slot that owns several points STACKS them and shows them all at once, the
+ * type shrinking to fit, so nothing is dropped and nothing overflows. `drawRow`
+ * paints one row given its cell and the shared fit, so a caller keeps its own
+ * chrome (a dot, a number, an icon).
+ *
+ * THE LAST RESORT. When the box is too short to hold every row at even the
+ * smallest ramp size (a hero layout handed a dozen long points), stacking them
+ * would overlap — so the list falls back to CYCLING: every point takes the WHOLE
+ * box in turn, crossfading in place as the narration reaches it. Same `drawRow`,
+ * just handed the full box and a crossfade alpha, so the caller is none the wiser.
+ * Layouts with room (the grids and lists) never reach this branch.
+ */
+function drawFittedList(
+  a: LayoutArgs,
+  indices: number[],
+  box: { x: number; y: number; w: number; h: number },
+  ramp: number[],
+  hardMaxLines: number,
+  drawRow: (text: string, index: number, cell: Cell, fit: FontFit) => void,
+  // The role the CALLER draws with, so the fit is measured in the same type stack
+  // it is rendered in — a title-stack list fitted as body would overflow.
+  measureRole: 'title' | 'headline' | 'body' | 'label' | 'badge' = 'body',
+): void {
+  const { ctx, slide, kit } = a;
+  const valid = indices.filter((i) => (slide.bullets[i] ?? '').trim());
+  if (!valid.length) return;
+  const { cells } = arrangeGrid(valid.length, box, 1, 8);
+  const texts = valid.map((i) => slide.bullets[i]);
+  const fit = fitFont(ctx, kit, measureRole, texts, box.w, cells[0].h - 4, hardMaxLines, ramp);
+
+  // Static stacking is legible only if a row's cell can hold at least one line.
+  if (cells[0].h >= fit.lineH) {
+    valid.forEach((idx, k) => {
+      entering(a, cueBullet(idx), idx, 12, () => drawRow(slide.bullets[idx], idx, cells[k], fit));
+    });
+    return;
+  }
+
+  // Cycle fallback: one point at a time gets the whole box, refit to that height.
+  const whole: Cell = { x: box.x, y: box.y, w: box.w, h: box.h };
+  const cycleFit = fitFont(ctx, kit, measureRole, texts, box.w, box.h - 4, hardMaxLines, ramp);
+  if ((a.theme.revealMode ?? 'narration') === 'instant') {
+    entering(a, cueBullet(valid[0]), valid[0], 12, () => drawRow(slide.bullets[valid[0]], valid[0], whole, cycleFit));
+    return;
+  }
+  for (let k = 0; k < valid.length; k++) {
+    const idx = valid[k];
+    const enter = reveal(a, cueBullet(idx), idx);
+    // The next point's arrival fades this one out, so the two cross over in place.
+    const succ = k + 1 < valid.length ? reveal(a, cueBullet(valid[k + 1]), valid[k + 1]) : 0;
+    const alpha = Math.max(0, Math.min(1, enter * (1 - succ)));
+    if (alpha < 0.01) continue;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(0, (1 - Math.min(1, enter)) * 12);
+    drawRow(slide.bullets[idx], idx, whole, cycleFit);
+    ctx.restore();
+  }
+}
+
 function layoutMinimalHero(a: LayoutArgs): void {
   const { ctx, slide, style, kit } = a;
   // The title's own baseline decides where everything under it sits, so it is
@@ -824,13 +1059,29 @@ function layoutMinimalHero(a: LayoutArgs): void {
     kit.rule(ctx, CONTENT_LEFT, afterTitle + 84, 96 * p, 6, style.accent);
   });
 
-  if (slide.bullets[0]) {
-    entering(a, cueBullet(0), 2, 16, () => {
-      ctx.fillStyle = withAlpha(style.foreground, 0.72);
-      ctx.font = kit.font('body', 19);
-      drawWrapped(ctx, slide.bullets[0], CONTENT_LEFT, afterTitle + 140, 920, 30, 2);
-    });
-  }
+  // The supporting points sit beneath the rule as a fitted list: each reveals on
+  // its own cue and all of them stay on screen, the type shrinking to fit rather
+  // than cycling one at a time. A single-point hero is simply a one-row list.
+  const bulletIdx = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
+  const listTop = afterTitle + 118;
+  const box = { x: CONTENT_LEFT, y: listTop, w: 940, h: Math.max(64, 662 - listTop) };
+  const multi = bulletIdx.length > 1;
+  drawFittedList(a, bulletIdx, box, [22, 20, 18, 17, 16, 15, 14], multi ? 2 : 3, (text, _index, cell, fit) => {
+    const midY = cell.y + cell.h / 2;
+    if (multi) {
+      ctx.fillStyle = style.accent;
+      ctx.beginPath();
+      ctx.arc(cell.x + 5, midY, Math.max(3, Math.round(fit.font * 0.26)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const tx = multi ? cell.x + 24 : cell.x;
+    const tw = cell.w - (multi ? 24 : 0);
+    ctx.fillStyle = withAlpha(style.foreground, 0.72);
+    ctx.font = kit.font('body', fit.font);
+    const lines = Math.min(fit.maxLines, wrapLines(text, tw, (s) => ctx.measureText(s).width).length);
+    const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+    drawWrapped(ctx, text, tx, top, tw, fit.lineH, fit.maxLines);
+  });
 }
 
 function layoutSplitColumns(a: LayoutArgs): void {
@@ -839,37 +1090,72 @@ function layoutSplitColumns(a: LayoutArgs): void {
   const titleLines = Math.min(3, wrapLines(slide.title, 400, (s) => ctx.measureText(s).width).length);
   const afterTitle = 292 + titleLines * 46;
 
+  // The right-hand cards live in a fixed band and centre themselves in it. The
+  // LEFT column must co-centre with that same band, or a short title floats up
+  // top with dead space beneath it while the cards sit centred — the two halves
+  // read as unrelated. Measure the left block (icon → rule) and shift it so its
+  // centre lands on the band's centre: now both columns share one optical centre
+  // and the composition reads as deliberate at any title length or bullet count.
+  //
+  // The band is centred on the STAGE middle (360) — BAND_TOP 124 + BAND_H/2 236 —
+  // so the whole composition sits in the true vertical centre with equal margins
+  // top and bottom, rather than riding low. Both columns follow this centre.
+  const BAND_H = 472;
+  const bandCenter = STAGE_HEIGHT / 2;
+  const BAND_TOP = bandCenter - BAND_H / 2;
+  const ICON_Y = 180;
+  const leftBlockBottom = afterTitle + 100; // rule sits at afterTitle+96 (+4 tall)
+  const dyLeft = bandCenter - (ICON_Y + leftBlockBottom) / 2;
+
   entering(a, CUE_TITLE, 0, 14, (p) => {
-    drawIcon(ctx, a.assets, slide.iconKeywords[0], CONTENT_LEFT, 180, 56, p);
+    drawIcon(ctx, a.assets, slide.iconKeywords[0], CONTENT_LEFT, ICON_Y + dyLeft, 56, p);
     ctx.fillStyle = style.foreground;
     ctx.font = kit.font('title', 38);
-    drawWrapped(ctx, slide.title, CONTENT_LEFT, 292, 400, 46, 3);
+    drawWrapped(ctx, slide.title, CONTENT_LEFT, 292 + dyLeft, 400, 46, 3);
   });
 
   entering(a, CUE_HEADLINE, 1, 12, () => {
     ctx.fillStyle = style.accent;
     ctx.font = kit.font('label', 13);
-    drawWrapped(ctx, kit.label(slide.headline), CONTENT_LEFT, afterTitle + 24, 400, 20, 3);
+    drawWrapped(ctx, kit.label(slide.headline), CONTENT_LEFT, afterTitle + 24 + dyLeft, 400, 20, 3);
   });
 
   entering(a, CUE_RULE, 1, 0, (p) => {
-    kit.rule(ctx, CONTENT_LEFT, afterTitle + 96, 48 * p, 4, style.accent);
+    kit.rule(ctx, CONTENT_LEFT, afterTitle + 96 + dyLeft, 48 * p, 4, style.accent);
   });
 
-  const items = slide.bullets.slice(0, 4);
-  const gap = 14;
-  const cardH = Math.min(126, (472 - gap * (items.length - 1)) / Math.max(1, items.length));
+  // The points fill a fixed band down the right side, one row each, centred in
+  // the band. Up to four keep the CARD treatment (a panel per row); past that the
+  // panels would read as a table, so the rows drop to a plain dot + text list — a
+  // narrower cousin of bullet-list — and the type shrinks to fit (fitFont). Either
+  // way every point has a static row and reveals on its own cue; nothing overflows
+  // and nothing is dropped, 1 through 12.
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
+  const count = Math.max(1, items.length);
+  const usePanel = count <= 4;
+  const rightBand = { x: 560, y: BAND_TOP, w: 632, h: BAND_H };
+  const { cells } = arrangeGrid(count, rightBand, 1, usePanel ? 14 : 8);
+  const dotX = cells[0].x + 22;
+  const textX = cells[0].x + 44;
+  const textW = rightBand.w - 44 - 20;
+  const fit = fitFont(ctx, kit, 'body', items, textW, cells[0].h - (usePanel ? 12 : 4), usePanel ? 3 : 2, [17, 16, 15, 14, 13]);
+
   items.forEach((bullet, i) => {
-    const y = 176 + i * (cardH + gap);
+    const cell = cells[i];
+    const midY = cell.y + cell.h / 2;
     entering(a, cueBullet(i), i, 22, () => {
-      kit.panel(ctx, 560, y, 632, cardH);
+      if (usePanel) kit.panel(ctx, cell.x, cell.y, cell.w, cell.h);
+      ctx.font = kit.font('body', fit.font);
+      // Vertically centre the (possibly wrapped) text on the row and sit the dot
+      // on that same optical centre, so dot and line read as one row.
+      const lines = Math.min(fit.maxLines, wrapLines(bullet, textW, (s) => ctx.measureText(s).width).length);
+      const textTop = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
       ctx.fillStyle = style.accent;
       ctx.beginPath();
-      ctx.arc(596, y + cardH / 2, 6, 0, Math.PI * 2);
+      ctx.arc(dotX, midY, Math.max(4, Math.round(fit.font * 0.32)), 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = withAlpha(style.foreground, 0.92);
-      ctx.font = kit.font('body', 17);
-      drawWrapped(ctx, bullet, 626, y + cardH / 2 - 4, 528, 24, 3);
+      drawWrapped(ctx, bullet, textX, textTop, textW, fit.lineH, fit.maxLines);
     });
   });
 }
@@ -892,19 +1178,38 @@ function layoutDataFocus(a: LayoutArgs): void {
     drawWrapped(ctx, slide.title, STAGE_WIDTH / 2, 300, 1000, 56, 2);
   });
 
-  const items = slide.bullets.slice(0, 2);
-  items.forEach((bullet, i) => {
-    const x = items.length === 1 ? 340 : i === 0 ? 104 : 664;
-    entering(a, cueBullet(i), i, 22, () => {
-      kit.panel(ctx, x, 372, 512, 232);
+  // Two focus panels. Points are split CONTIGUOUSLY — first half left, second half
+  // right — and each panel STACKS its share as a fitted numbered list (all shown at
+  // once, type shrinking to fit) rather than cycling through them. The panel is
+  // static chrome; it enters with its first owned point.
+  const valid = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim()).slice(0, MAX_RENDERED_BULLETS);
+  const n = valid.length;
+  const slotCount = n <= 1 ? 1 : 2;
+  const half = Math.ceil(n / slotCount);
+  const panelW = 512;
+  const numW = 42;
+  for (let slot = 0; slot < slotCount; slot++) {
+    const idxs = valid.slice(slot * half, slot * half + half);
+    if (!idxs.length) continue;
+    const px = slotCount === 1 ? 384 : slot === 0 ? 104 : 664;
+    entering(a, cueBullet(idxs[0]), idxs[0], 22, () => kit.panel(ctx, px, 372, panelW, 232));
+    const box = { x: px + 32 + numW, y: 388, w: panelW - 64 - numW, h: 204 };
+    drawFittedList(a, idxs, box, [22, 20, 19, 18, 17, 16, 15, 14], 3, (text, index, cell, fit) => {
+      const ord = valid.indexOf(index) + 1;
+      const midY = cell.y + cell.h / 2;
+      ctx.textAlign = 'left';
       ctx.fillStyle = style.accent;
-      ctx.font = kit.font('label', 14);
-      ctx.fillText(`0${i + 1}`, x + 40, 420);
+      ctx.font = kit.font('label', Math.max(11, Math.round(fit.font * 0.75)));
+      ctx.textBaseline = 'middle';
+      ctx.fillText(ord < 10 ? `0${ord}` : String(ord), cell.x - numW, midY);
+      ctx.textBaseline = 'alphabetic';
       ctx.fillStyle = withAlpha(style.foreground, 0.9);
-      ctx.font = kit.font('body', 19);
-      drawWrapped(ctx, bullet, x + 40, 464, 432, 28, 4);
+      ctx.font = kit.font('body', fit.font);
+      const lines = Math.min(fit.maxLines, wrapLines(text, cell.w, (s) => ctx.measureText(s).width).length);
+      const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+      drawWrapped(ctx, text, cell.x, top, cell.w, fit.lineH, fit.maxLines);
     });
-  });
+  }
 }
 
 function layoutFeatureGrid(a: LayoutArgs): void {
@@ -921,26 +1226,36 @@ function layoutFeatureGrid(a: LayoutArgs): void {
     drawWrapped(ctx, slide.headline, CONTENT_LEFT, 202, 1000, 24, 1);
   });
 
-  const items = slide.bullets.slice(0, 4);
+  // A card per point, arranged as a balanced grid: one row up to four wide, then
+  // two rows, then three (12 = 4×3). Card size, icon and type all scale to the
+  // cell (fitFont), so the grid grows in DENSITY rather than shrinking every card
+  // into a sliver the way the old single-row `cardW/count` did past four points.
+  // The card's ICON shares the bullet's cue: a pictogram on its own beat reads as
+  // decoration, not as a label — one cue, one idea. Static cells, per-card reveal.
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
   const count = Math.max(1, items.length);
-  const gap = 20;
-  const cardW = (STAGE_WIDTH - CONTENT_LEFT * 2 - gap * (count - 1)) / count;
+  const rows = Math.ceil(count / 4);
+  const cols = Math.ceil(count / rows);
+  const band = { x: CONTENT_LEFT, y: 240, w: STAGE_WIDTH - CONTENT_LEFT * 2, h: 420 };
+  const { cells } = arrangeGrid(count, band, cols, 20);
+  const pad = Math.max(14, Math.round(Math.min(cells[0].w, cells[0].h) * 0.11));
+  const iconSize = Math.max(24, Math.min(48, Math.round(cells[0].h * 0.26)));
+  const fit = fitFont(ctx, kit, 'body', items, cells[0].w - pad * 2, cells[0].h - iconSize - pad * 2 - 12, 6, [18, 17, 16, 15, 14, 13, 12]);
 
   items.forEach((bullet, i) => {
-    const x = CONTENT_LEFT + i * (cardW + gap);
-    // The card's ICON shares the bullet's cue on purpose: a pictogram that
-    // arrives on its own beat reads as decoration, not as a label for the point
-    // being made. One cue, one idea.
+    const cell = cells[i];
+    const cxp = cell.x + cell.w / 2;
+    const cyp = cell.y + cell.h / 2;
     entering(a, cueBullet(i), i, 0, (p) => {
       const s = 0.96 + p * 0.04;
-      ctx.translate(x + cardW / 2, 400);
+      ctx.translate(cxp, cyp);
       ctx.scale(s, s);
-      ctx.translate(-(x + cardW / 2), -400);
-      kit.panel(ctx, x, 250, cardW, 300, { stroke: withAlpha(style.accent, 0.28) });
-      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], x + 28, 282, 44, p);
+      ctx.translate(-cxp, -cyp);
+      kit.panel(ctx, cell.x, cell.y, cell.w, cell.h, { stroke: withAlpha(style.accent, 0.28) });
+      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], cell.x + pad, cell.y + pad, iconSize, p);
       ctx.fillStyle = withAlpha(style.foreground, 0.88);
-      ctx.font = kit.font('body', 17);
-      drawWrapped(ctx, bullet, x + 28, 372, cardW - 56, 25, 6);
+      ctx.font = kit.font('body', fit.font);
+      drawWrapped(ctx, bullet, cell.x + pad, cell.y + pad + iconSize + fit.font, cell.w - pad * 2, fit.lineH, fit.maxLines);
     });
   });
 }
@@ -953,46 +1268,62 @@ function layoutProcessFlow(a: LayoutArgs): void {
     drawWrapped(ctx, slide.title, CONTENT_LEFT, 160, 1100, 42, 1);
   });
 
-  const items = slide.bullets.slice(0, 4);
+  // Steps flow left-to-right, wrapping into rows past five so a twelve-step
+  // process is a 4×3 grid of numbered cards rather than twelve slivers. The step
+  // NUMBER carries the order across a row break; the → connector is drawn only
+  // between horizontally-adjacent cards. Card, badge, icon and type scale to the
+  // cell (fitFont). The connector rides `cueLink` so it draws as the narration
+  // travels between two steps — the motion the diagram describes.
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
   const count = Math.max(1, items.length);
-  const arrow = 46;
-  const cardW = (STAGE_WIDTH - CONTENT_LEFT * 2 - arrow * (count - 1)) / count;
+  const perRow = count <= 5 ? count : 4;
+  const rows = Math.ceil(count / perRow);
+  const cols = Math.ceil(count / rows);
+  const arrow = 40;
+  const band = { x: CONTENT_LEFT, y: 236, w: STAGE_WIDTH - CONTENT_LEFT * 2, h: 420 };
+  const { cells } = arrangeGrid(count, band, cols, arrow);
+  const pad = Math.max(14, Math.round(Math.min(cells[0].w, cells[0].h) * 0.1));
+  const badgeR = Math.max(13, Math.min(20, Math.round(cells[0].h * 0.1)));
+  const iconSize = Math.max(22, Math.min(40, Math.round(cells[0].h * 0.19)));
+  const fit = fitFont(ctx, kit, 'body', items, cells[0].w - pad * 2, cells[0].h - badgeR * 2 - pad * 2 - 8, 5, [16, 15, 14, 13, 12]);
 
   items.forEach((bullet, i) => {
-    const x = CONTENT_LEFT + i * (cardW + arrow);
+    const cell = cells[i];
+    const cxp = cell.x + cell.w / 2;
+    const cyp = cell.y + cell.h / 2;
     entering(a, cueBullet(i), i, 0, (p) => {
       const s = 0.9 + p * 0.1;
-      ctx.translate(x + cardW / 2, 372);
+      ctx.translate(cxp, cyp);
       ctx.scale(s, s);
-      ctx.translate(-(x + cardW / 2), -372);
+      ctx.translate(-cxp, -cyp);
 
-      kit.panel(ctx, x, 252, cardW, 240);
+      kit.panel(ctx, cell.x, cell.y, cell.w, cell.h);
       // Step number badge — the ordering IS the message in a process layout.
-      kit.badge(ctx, x + 44, 296, 20, style.accent);
+      kit.badge(ctx, cell.x + pad + badgeR, cell.y + pad + badgeR, badgeR, style.accent);
       ctx.save();
       ctx.fillStyle = style.accent;
-      ctx.font = kit.font('badge', 16);
+      ctx.font = kit.font('badge', Math.round(badgeR * 0.8));
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(String(i + 1), x + 44, 297);
+      ctx.fillText(String(i + 1), cell.x + pad + badgeR, cell.y + pad + badgeR + 1);
       ctx.restore();
 
-      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], x + cardW - 68, 276, 40, p);
+      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], cell.x + cell.w - pad - iconSize, cell.y + pad, iconSize, p);
       ctx.fillStyle = withAlpha(style.foreground, 0.9);
-      ctx.font = kit.font('body', 16);
-      drawWrapped(ctx, bullet, x + 28, 366, cardW - 56, 23, 5);
+      ctx.font = kit.font('body', fit.font);
+      drawWrapped(ctx, bullet, cell.x + pad, cell.y + pad + badgeR * 2 + fit.font, cell.w - pad * 2, fit.lineH, fit.maxLines);
     });
 
-    // The connector is cued BETWEEN its two steps (see cueLink), so the arrow
-    // draws while the narration is travelling from one step to the next — the
-    // motion the diagram is trying to describe. Its `n + 0.5` fallback keeps the
-    // same half-beat offset it always had when there is no narration.
-    if (i < items.length - 1) {
+    const sameRowNext = i < count - 1 && cells[i + 1].y === cell.y;
+    if (sameRowNext) {
       entering(a, cueLink(i), i + 0.5, 0, () => {
         ctx.fillStyle = style.accent;
-        ctx.font = kit.font('headline', 26);
+        ctx.font = kit.font('headline', Math.min(26, Math.round(arrow * 0.6)));
         ctx.textAlign = 'center';
-        ctx.fillText('→', x + cardW + arrow / 2, 382);
+        ctx.textBaseline = 'middle';
+        ctx.fillText('→', (cell.x + cell.w + cells[i + 1].x) / 2, cyp);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
       });
     }
   });
@@ -1012,24 +1343,47 @@ function layoutComparison(a: LayoutArgs): void {
     drawWrapped(ctx, slide.headline, CONTENT_LEFT, 204, 1000, 24, 1);
   });
 
-  const items = slide.bullets.slice(0, 2);
-  items.forEach((bullet, i) => {
-    const x = i === 0 ? CONTENT_LEFT : 664;
-    entering(a, cueBullet(i), i, 0, (p) => {
+  // Two opposed sides — accent vs neutral. Points split CONTIGUOUSLY (first half
+  // one side, second half the other) and each side STACKS its share as a fitted
+  // list under its icon, all shown at once, rather than cycling through them. The
+  // panel + icon are static chrome (they enter with the side's first point).
+  const valid = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim()).slice(0, MAX_RENDERED_BULLETS);
+  const n = valid.length;
+  const slotCount = n <= 1 ? 1 : 2;
+  const half = Math.ceil(n / slotCount);
+  for (let slot = 0; slot < slotCount; slot++) {
+    const idxs = valid.slice(slot * half, slot * half + half);
+    if (!idxs.length) continue;
+    const x = slot === 0 ? CONTENT_LEFT : 664;
+    entering(a, cueBullet(idxs[0]), idxs[0], 0, (p) => {
       const s = 0.92 + p * 0.08;
       ctx.translate(x + 264, 400);
       ctx.scale(s, s);
       ctx.translate(-(x + 264), -400);
-      // The two sides read as opposed: accent vs neutral, not two identical cards.
-      const fill = i === 0 ? withAlpha(style.accent, 0.1) : withAlpha(style.foreground, 0.04);
-      const stroke = i === 0 ? withAlpha(style.accent, 0.35) : withAlpha(style.foreground, 0.12);
+      const fill = slot === 0 ? withAlpha(style.accent, 0.1) : withAlpha(style.foreground, 0.04);
+      const stroke = slot === 0 ? withAlpha(style.accent, 0.35) : withAlpha(style.foreground, 0.12);
       kit.panel(ctx, x, 250, 528, 306, { fill, stroke });
-      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], x + 40, 288, 42, p);
-      ctx.fillStyle = withAlpha(style.foreground, 0.92);
-      ctx.font = kit.font('body', 18);
-      drawWrapped(ctx, bullet, x + 40, 374, 448, 27, 6);
+      drawIcon(ctx, a.assets, slide.iconKeywords[idxs[0] + 1] ?? slide.iconKeywords[0], x + 40, 288, 42, p);
     });
-  });
+    const multi = idxs.length > 1;
+    const box = { x: x + 40, y: 356, w: 448, h: 184 };
+    drawFittedList(a, idxs, box, [18, 17, 16, 15, 14, 13], multi ? 3 : 5, (text, _index, cell, fit) => {
+      const midY = cell.y + cell.h / 2;
+      if (multi) {
+        ctx.fillStyle = slot === 0 ? style.accent : withAlpha(style.foreground, 0.5);
+        ctx.beginPath();
+        ctx.arc(cell.x + 4, midY, Math.max(3, Math.round(fit.font * 0.28)), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const tx = multi ? cell.x + 22 : cell.x;
+      const tw = cell.w - (multi ? 22 : 0);
+      ctx.fillStyle = withAlpha(style.foreground, 0.92);
+      ctx.font = kit.font('body', fit.font);
+      const lines = Math.min(fit.maxLines, wrapLines(text, tw, (s) => ctx.measureText(s).width).length);
+      const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+      drawWrapped(ctx, text, tx, top, tw, fit.lineH, fit.maxLines);
+    });
+  }
 }
 
 /** A principle or quotation, set large and centred with oversized quote marks.
@@ -1061,15 +1415,32 @@ function layoutQuote(a: LayoutArgs): void {
   });
 
   // Attribution — the title doubles as the source when a headline carried the
-  // quote itself, so this never repeats what is already on screen.
+  // quote itself, so this never repeats what is already on screen. It rides the
+  // RULE's cue rather than bullet 0's: the bullets are the quotation's supporting
+  // points now, and each keeps its own cue in the strip below.
   if (slide.title && slide.headline) {
-    entering(a, cueBullet(0), 3, 12, () => {
+    entering(a, CUE_RULE, 3, 12, () => {
       ctx.textAlign = 'center';
       ctx.fillStyle = withAlpha(style.foreground, 0.66);
       ctx.font = kit.font('label', 17);
       ctx.fillText(kit.label(slide.title), STAGE_WIDTH / 2, 522);
     });
   }
+
+  // The quotation's supporting points sit centred below the attribution as a
+  // fitted list — each revealed as the narration reaches it, all remaining on
+  // screen, the type shrinking to fit rather than cycling. The words stay the focus.
+  const quoteIdx = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
+  drawFittedList(a, quoteIdx, { x: 190, y: 556, w: STAGE_WIDTH - 380, h: 116 }, [19, 18, 17, 16, 15, 14], 2, (text, _index, cell, fit) => {
+    const midY = cell.y + cell.h / 2;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = withAlpha(style.foreground, 0.7);
+    ctx.font = kit.font('body', fit.font);
+    const lines = Math.min(fit.maxLines, wrapLines(text, cell.w, (s) => ctx.measureText(s).width).length);
+    const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+    drawWrapped(ctx, text, cell.x + cell.w / 2, top, cell.w, fit.lineH, fit.maxLines);
+    ctx.textAlign = 'left';
+  });
 }
 
 /**
@@ -1138,12 +1509,35 @@ function layoutBigStat(a: LayoutArgs): void {
     ctx.restore();
   });
 
-  entering(a, cueBullet(0), 2, 14, () => {
+  // The number leads and holds; the caption line beneath it CYCLES through the
+  // slide's points, each crossfading in place as its words are spoken — so a stat
+  // slide with several points keeps them all instead of showing only the first.
+  const drawCaption = (text: string) => {
     ctx.textAlign = 'center';
     ctx.fillStyle = withAlpha(style.foreground, 0.8);
     ctx.font = kit.font('body', 21);
-    drawWrapped(ctx, slide.bullets[0] ?? slide.headline, STAGE_WIDTH / 2, 470, 860, 30, 2);
-  });
+    drawWrapped(ctx, text, STAGE_WIDTH / 2, 470, 860, 30, 2);
+    ctx.textAlign = 'left';
+  };
+  const captionIndices = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
+  if (captionIndices.length <= 1) {
+    const idx = captionIndices[0];
+    if (idx != null) entering(a, cueBullet(idx), idx, 14, () => drawCaption(slide.bullets[idx]));
+    else if (slide.headline) entering(a, cueBullet(0), 2, 14, () => drawCaption(slide.headline));
+  } else {
+    // Several points under one figure: a fitted centred list, all shown at once
+    // beneath the number, rather than one caption cycling through them.
+    drawFittedList(a, captionIndices, { x: 210, y: 452, w: STAGE_WIDTH - 420, h: 200 }, [21, 20, 18, 17, 16, 15, 14], 2, (text, _index, cell, fit) => {
+      const midY = cell.y + cell.h / 2;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = withAlpha(style.foreground, 0.8);
+      ctx.font = kit.font('body', fit.font);
+      const lines = Math.min(fit.maxLines, wrapLines(text, cell.w, (s) => ctx.measureText(s).width).length);
+      const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+      drawWrapped(ctx, text, cell.x + cell.w / 2, top, cell.w, fit.lineH, fit.maxLines);
+      ctx.textAlign = 'left';
+    });
+  }
 }
 
 /** Ordered events on a horizontal spine. Distinct from process-flow: that one
@@ -1158,40 +1552,88 @@ function layoutTimeline(a: LayoutArgs): void {
     drawWrapped(ctx, slide.title, CONTENT_LEFT, 168, 1100, 42, 1);
   });
 
-  const items = slide.bullets.slice(0, 4);
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
   const count = Math.max(1, items.length);
-  const spineY = 372;
-  const left = CONTENT_LEFT + 24;
-  const span = STAGE_WIDTH - (CONTENT_LEFT + 24) * 2;
-  const step = count > 1 ? span / (count - 1) : 0;
 
-  // The rail WIPES in left-to-right ahead of the nodes, so the eye is already
-  // travelling in reading order when the first node lands on it.
+  // Up to five events read best on a HORIZONTAL spine — the spacing carries the
+  // meaning. Past that the alternating labels would collide, so the spine turns
+  // VERTICAL (nodes down the left, labels to their right), which scales cleanly to
+  // twelve. Both branches place every node statically and reveal each on its cue.
+  if (count <= 5) {
+    const spineY = 372;
+    const left = CONTENT_LEFT + 24;
+    const span = STAGE_WIDTH - (CONTENT_LEFT + 24) * 2;
+    const step = count > 1 ? span / (count - 1) : 0;
+    const labelW = count > 1 ? Math.min(240, step - 20) : 240;
+
+    // The rail WIPES in left-to-right ahead of the nodes, so the eye is already
+    // travelling in reading order when the first node lands on it.
+    entering(a, CUE_RULE, 0.5, 0, (p) => {
+      kit.rule(ctx, left, spineY - 2, span * p, 4, withAlpha(style.accent, 0.45));
+    });
+
+    const fit = fitFont(ctx, kit, 'body', items, labelW, 66, 3, [16, 15, 14, 13]);
+    items.forEach((bullet, i) => {
+      const x = count > 1 ? left + i * step : left + span / 2;
+      entering(a, cueBullet(i), i + 1, 0, (p) => {
+        kit.badge(ctx, x, spineY, 13 + p * 3, style.accent);
+        ctx.save();
+        ctx.fillStyle = style.accent;
+        ctx.font = kit.font('badge', 13);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(i + 1), x, spineY + 1);
+        ctx.restore();
+
+        // Alternate above/below the spine so the labels never collide.
+        const above = i % 2 === 0;
+        ctx.fillStyle = withAlpha(style.foreground, 0.88);
+        ctx.font = kit.font('body', fit.font);
+        ctx.textAlign = 'center';
+        const lines = wrapLines(bullet, labelW, (t) => ctx.measureText(t).width).slice(0, fit.maxLines);
+        const y = above ? spineY - 44 - (lines.length - 1) * fit.lineH : spineY + 46;
+        lines.forEach((line, k) => ctx.fillText(line, x, y + k * fit.lineH));
+        ctx.textAlign = 'left';
+      });
+    });
+    return;
+  }
+
+  // Vertical spine: one row per event, node on the rail, label to its right.
+  const top = 214;
+  const bottom = 662;
+  const spineX = CONTENT_LEFT + 26;
+  const rowH = (bottom - top) / count;
+  const nodeR = Math.max(9, Math.min(14, Math.round(rowH * 0.22)));
+  const labelX = spineX + 42;
+  const labelW = STAGE_WIDTH - labelX - CONTENT_LEFT;
+  const fit = fitFont(ctx, kit, 'body', items, labelW, rowH - 6, 2, [18, 17, 16, 15, 14, 13]);
+
   entering(a, CUE_RULE, 0.5, 0, (p) => {
-    kit.rule(ctx, left, spineY - 2, span * p, 4, withAlpha(style.accent, 0.45));
+    ctx.fillStyle = withAlpha(style.accent, 0.4);
+    ctx.fillRect(spineX - 2, top, 4, (bottom - top) * p);
   });
 
   items.forEach((bullet, i) => {
-    const x = count > 1 ? left + i * step : left + span / 2;
+    const cy = top + rowH * (i + 0.5);
     entering(a, cueBullet(i), i + 1, 0, (p) => {
-      kit.badge(ctx, x, spineY, 13 + p * 3, style.accent);
+      kit.badge(ctx, spineX, cy, nodeR + p * 2, style.accent);
       ctx.save();
       ctx.fillStyle = style.accent;
-      ctx.font = kit.font('badge', 13);
+      ctx.font = kit.font('badge', Math.round(nodeR * 0.85));
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(String(i + 1), x, spineY + 1);
+      ctx.fillText(String(i + 1), spineX, cy + 1);
       ctx.restore();
 
-      // Alternate above/below the spine so four labels never collide.
-      const above = i % 2 === 0;
       ctx.fillStyle = withAlpha(style.foreground, 0.88);
-      ctx.font = kit.font('body', 16);
-      ctx.textAlign = 'center';
-      const lines = wrapLines(bullet, 240, (t) => ctx.measureText(t).width).slice(0, 3);
-      const y = above ? spineY - 56 - (lines.length - 1) * 22 : spineY + 52;
-      lines.forEach((line, k) => ctx.fillText(line, x, y + k * 22));
+      ctx.font = kit.font('body', fit.font);
       ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const lines = wrapLines(bullet, labelW, (t) => ctx.measureText(t).width).slice(0, fit.maxLines);
+      const y0 = cy - ((lines.length - 1) * fit.lineH) / 2;
+      lines.forEach((line, k) => ctx.fillText(line, labelX, y0 + k * fit.lineH));
+      ctx.textBaseline = 'alphabetic';
     });
   });
 }
@@ -1234,6 +1676,22 @@ function layoutSectionBreak(a: LayoutArgs): void {
       ctx.textAlign = 'left';
     });
   }
+
+  // A divider is deliberately sparse — but when one carries points (a shuffled
+  // `divider` slide can), they sit centred below the headline as a fitted list,
+  // each revealed as it is spoken. No-ops for the usual point-free break, so its
+  // calm holds.
+  const dividerIdx = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
+  drawFittedList(a, dividerIdx, { x: 230, y: titleBottom + 92, w: STAGE_WIDTH - 460, h: 120 }, [18, 17, 16, 15, 14], 2, (text, _index, cell, fit) => {
+    const midY = cell.y + cell.h / 2;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = withAlpha(style.foreground, 0.66);
+    ctx.font = kit.font('body', fit.font);
+    const lines = Math.min(fit.maxLines, wrapLines(text, cell.w, (s) => ctx.measureText(s).width).length);
+    const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+    drawWrapped(ctx, text, cell.x + cell.w / 2, top, cell.w, fit.lineH, fit.maxLines);
+    ctx.textAlign = 'left';
+  });
 }
 
 /** The plain vertical list. Unglamorous and the most reusable thing here — the
@@ -1254,16 +1712,31 @@ function layoutBulletList(a: LayoutArgs): void {
     drawWrapped(ctx, slide.headline, CONTENT_LEFT, 228, 1000, 26, 1);
   });
 
-  const items = slide.bullets.slice(0, 4);
+  // Every point gets its own row in one column: the stage is wide (1104px), so a
+  // short point stays a single readable line even at twelve rows. The band is
+  // divided evenly by the count and the type shrinks a notch per density band
+  // (fitFont), so the list never marches off the bottom the way the old fixed
+  // `306 + i*74` pitch did past four rows. Positions are static; each row still
+  // reveals on its own cue.
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
+  const count = Math.max(1, items.length);
+  const band = { x: CONTENT_LEFT, y: 296, w: STAGE_WIDTH - CONTENT_LEFT * 2, h: 372 };
+  const { cells } = arrangeGrid(count, band, 1, 6);
+  const markerGap = 34;
+  const textW = cells[0].w - markerGap;
+  const fit = fitFont(ctx, kit, 'body', items, textW, cells[0].h, 2, [21, 20, 18, 17, 16, 15, 14, 13]);
+
   items.forEach((bullet, i) => {
-    const y = 306 + i * 74;
+    const cell = cells[i];
+    // Baseline sits one ascent below the cell top; the marker rides that line's
+    // optical centre. A marker per row rather than a panel per row: rows of
+    // panels read as a table, a different claim about the content.
+    const baseline = cell.y + fit.font;
     entering(a, cueBullet(i), i + 1, 14, () => {
-      // A marker per row rather than a panel per row: at four rows the panels
-      // read as a table, which is a different claim about the content.
-      kit.badge(ctx, CONTENT_LEFT + 10, y - 6, 7, style.accent);
+      kit.badge(ctx, cell.x + 8, baseline - fit.font * 0.32, Math.max(5, Math.round(fit.font * 0.3)), style.accent);
       ctx.fillStyle = withAlpha(style.foreground, 0.9);
-      ctx.font = kit.font('body', 21);
-      drawWrapped(ctx, bullet, CONTENT_LEFT + 34, y, 1020, 30, 2);
+      ctx.font = kit.font('body', fit.font);
+      drawWrapped(ctx, bullet, cell.x + markerGap, baseline, textW, fit.lineH, fit.maxLines);
     });
   });
 }
@@ -1281,18 +1754,29 @@ function layoutIconRow(a: LayoutArgs): void {
     ctx.textAlign = 'left';
   });
 
-  const items = slide.bullets.slice(0, 4);
+  // A single row of pictograms up to six wide; past that it wraps into a balanced
+  // grid (two rows of up to six) rather than squeezing twelve cells into one
+  // unreadable row. The icon scales with its cell and the caption shrinks to fit
+  // (fitFont), so an eight-item icon-row is a smaller version of a four-item one,
+  // not a broken one. Static cells, per-icon reveal.
+  const items = slide.bullets.slice(0, MAX_RENDERED_BULLETS).filter((b) => b.trim());
   const count = Math.max(1, items.length);
-  const cell = (STAGE_WIDTH - CONTENT_LEFT * 2) / count;
+  const rows = Math.ceil(count / 6);
+  const cols = Math.ceil(count / rows);
+  const band = { x: CONTENT_LEFT, y: 288, w: STAGE_WIDTH - CONTENT_LEFT * 2, h: 372 };
+  const { cells } = arrangeGrid(count, band, cols, 24);
+  const iconSize = Math.max(30, Math.min(72, Math.round(cells[0].h * 0.42)));
+  const fit = fitFont(ctx, kit, 'body', items, cells[0].w - 20, cells[0].h - iconSize - 20, 3, [18, 17, 16, 15, 14, 13, 12]);
 
   items.forEach((bullet, i) => {
-    const cx = CONTENT_LEFT + cell * i + cell / 2;
+    const cell = cells[i];
+    const cx = cell.x + cell.w / 2;
     entering(a, cueBullet(i), i + 1, 16, (p) => {
-      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], cx - 34, 320, 68, p);
+      drawIcon(ctx, a.assets, slide.iconKeywords[i + 1] ?? slide.iconKeywords[0], cx - iconSize / 2, cell.y + 4, iconSize, p);
       ctx.textAlign = 'center';
       ctx.fillStyle = withAlpha(style.foreground, 0.88);
-      ctx.font = kit.font('body', 17);
-      drawWrapped(ctx, bullet, cx, 438, cell - 32, 24, 3);
+      ctx.font = kit.font('body', fit.font);
+      drawWrapped(ctx, bullet, cx, cell.y + iconSize + 26, cell.w - 16, fit.lineH, fit.maxLines);
       ctx.textAlign = 'left';
     });
   });
@@ -1311,29 +1795,40 @@ function layoutStatTrio(a: LayoutArgs): void {
     ctx.textAlign = 'left';
   });
 
-  const items = slide.bullets.slice(0, 3);
-  const count = Math.max(1, items.length);
-  const cell = (STAGE_WIDTH - CONTENT_LEFT * 2) / count;
-
-  items.forEach((bullet, i) => {
-    const x = CONTENT_LEFT + cell * i;
-    const cx = x + cell / 2;
-    entering(a, cueBullet(i), i + 1, 18, () => {
-      kit.panel(ctx, x + 10, 282, cell - 20, 240);
-      const stat = extractStat(bullet);
+  // Up to three figure columns. Points split CONTIGUOUSLY across the columns and
+  // each column STACKS its share (figure over caption) rather than cycling — so a
+  // metrics slide with more than three figures shrinks each figure to fit its
+  // stacked cell instead of hiding the extras. The panel is static chrome.
+  const valid = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim()).slice(0, MAX_RENDERED_BULLETS);
+  const n = Math.max(1, valid.length);
+  const slotCount = Math.min(3, n);
+  const colW = (STAGE_WIDTH - CONTENT_LEFT * 2) / slotCount;
+  const per = Math.ceil(n / slotCount);
+  for (let slot = 0; slot < slotCount; slot++) {
+    const idxs = valid.slice(slot * per, slot * per + per);
+    if (!idxs.length) continue;
+    const x = CONTENT_LEFT + colW * slot;
+    entering(a, cueBullet(idxs[0]), idxs[0] + 1, 18, () => kit.panel(ctx, x + 10, 282, colW - 20, 240));
+    const box = { x: x + 18, y: 300, w: colW - 36, h: 204 };
+    const many = idxs.length;
+    drawFittedList(a, idxs, box, [30, 26, 22, 20, 18, 16, 14], 2, (text, index, cell, fit) => {
+      const stat = extractStat(text);
+      const cx = cell.x + cell.w / 2;
+      const midY = cell.y + cell.h / 2;
+      const statFont = Math.min(Math.round(cell.h * 0.46), many === 1 ? 58 : many === 2 ? 40 : 30);
+      // The point minus its figure — repeating the number under itself reads as a stutter.
+      const caption = stat ? text.replace(stat, '').replace(/^[\s—–-]+/, '').trim() || text : text;
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
       ctx.fillStyle = style.accent;
-      ctx.font = kit.font('title', stat ? 62 : 34);
-      ctx.fillText(stat ?? String(i + 1), cx, 378);
-      // The bullet minus its figure — repeating the number under itself wastes
-      // the row and reads as a stutter.
-      const caption = stat ? bullet.replace(stat, '').replace(/^[\s—–-]+/, '').trim() || bullet : bullet;
+      ctx.font = kit.font('title', stat ? statFont : Math.round(statFont * 0.62));
+      ctx.fillText(stat ?? String(index + 1), cx, midY - 4);
       ctx.fillStyle = withAlpha(style.foreground, 0.82);
-      ctx.font = kit.font('body', 16);
-      drawWrapped(ctx, caption, cx, 424, cell - 56, 23, 3);
+      ctx.font = kit.font('body', fit.font);
+      drawWrapped(ctx, caption, cx, midY + fit.font + 6, cell.w - 8, fit.lineH, fit.maxLines);
       ctx.textAlign = 'left';
     });
-  });
+  }
 }
 
 /** One sentence given the whole stage. The `idea` shape's alternative to
@@ -1349,13 +1844,43 @@ function layoutSpotlight(a: LayoutArgs): void {
     ctx.textAlign = 'left';
   });
 
-  entering(a, CUE_HEADLINE, 1, 20, () => {
+  // The whole stage IS the placement. Each point takes it in turn, crossfading in
+  // place as the narration moves from one to the next — the spotlight literally
+  // moving between the slide's points. With no points it falls back to the headline.
+  const drawHero = (text: string) => {
     ctx.textAlign = 'center';
     ctx.fillStyle = style.foreground;
-    ctx.font = kit.font('title', 52);
-    drawWrapped(ctx, slide.headline || slide.bullets[0] || slide.title, STAGE_WIDTH / 2, 350, 1000, 66, 3);
+    ctx.font = kit.font('title', 50);
+    drawWrapped(ctx, text, STAGE_WIDTH / 2, 350, 1000, 64, 3);
     ctx.textAlign = 'left';
-  });
+  };
+  const heroIndices = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
+  if (heroIndices.length <= 1) {
+    const idx = heroIndices[0];
+    if (idx != null) entering(a, cueBullet(idx), idx, 20, () => drawHero(slide.bullets[idx]));
+    else entering(a, CUE_HEADLINE, 1, 20, () => drawHero(slide.headline || slide.title));
+  } else {
+    // Several points: the spotlight widens to hold them all as a fitted centred
+    // list, the type shrinking with the count, rather than moving between them.
+    drawFittedList(
+      a,
+      heroIndices,
+      { x: 140, y: 290, w: STAGE_WIDTH - 280, h: 208 },
+      [40, 34, 30, 26, 22, 20, 18],
+      2,
+      (text, _index, cell, fit) => {
+        const midY = cell.y + cell.h / 2;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = style.foreground;
+        ctx.font = kit.font('title', fit.font);
+        const lines = Math.min(fit.maxLines, wrapLines(text, cell.w, (s) => ctx.measureText(s).width).length);
+        const top = midY - ((lines - 1) * fit.lineH) / 2 + fit.font * 0.34;
+        drawWrapped(ctx, text, cell.x + cell.w / 2, top, cell.w, fit.lineH, fit.maxLines);
+        ctx.textAlign = 'left';
+      },
+      'title',
+    );
+  }
 
   entering(a, CUE_RULE, 2, 0, (p) => {
     kit.rule(ctx, STAGE_WIDTH / 2 - 48 * p, 522, 96 * p, 4, style.accent);
@@ -1412,6 +1937,19 @@ export function renderFrame(
   const slide = slides[idx];
   const style = resolveSlideStyle(slide, theme);
 
+  // Per-slide MOTION + colour effect resolve the same way colours do: an override
+  // wins, else the deck value. Built once and threaded wherever the render reads
+  // motion (the entrance spring, and element choreography via LayoutArgs.theme)
+  // or the colour wash — so pinning a slide's feel/effect carries into the
+  // export, and clearing it falls straight back to the deck.
+  const motionTheme: DeckTheme = {
+    ...theme,
+    revealMode: slide.overrides?.revealMode ?? theme.revealMode,
+    staggerFrames: slide.overrides?.staggerFrames ?? theme.staggerFrames,
+    spring: slide.overrides?.spring ?? theme.spring,
+    colorEffectId: slide.overrides?.colorEffectId ?? theme.colorEffectId,
+  };
+
   // Backdrop uses the SLIDE's resolved colours (a per-slide override must
   // repaint the treatment too, not just the text).
   paintBackdrop(ctx, visual, style.background, style.accent, style.foreground);
@@ -1447,11 +1985,11 @@ export function renderFrame(
 
   // Colour effect over the backdrop (and image), under the content. Uses the
   // resolved accent so a per-slide colour override carries the effect with it.
-  const effect = getColorEffect(theme.colorEffectId);
+  const effect = getColorEffect(motionTheme.colorEffectId);
   if (effect.intensity > 0) paintColorEffect(ctx, effect, style.background, style.accent, time);
 
   const localFrame = Math.max(0, (time - slide.start) * FPS);
-  const progress = spring({ frame: localFrame, ...theme.spring });
+  const progress = spring({ frame: localFrame, ...motionTheme.spring });
 
   ctx.save();
   ctx.textAlign = 'left';
@@ -1470,7 +2008,7 @@ export function renderFrame(
   }
 
   drawLogo(ctx, theme, assets, kit);
-  (LAYOUTS[style.layout] ?? layoutMinimalHero)({ ctx, slide, style, theme, kit, assets, localFrame, time });
+  (LAYOUTS[style.layout] ?? layoutMinimalHero)({ ctx, slide, style, theme: motionTheme, kit, assets, localFrame, time });
 
   ctx.restore();
 

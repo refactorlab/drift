@@ -11,14 +11,18 @@ import { Settings } from './Settings';
 import { Context } from './Context';
 import { LivePipelineRun } from './LivePipelineRun';
 import { Playground } from './Playground';
+import { WhatsNew } from './WhatsNew';
 import '../ui/theme.css';
 import './app.css';
 
-type View = 'chat' | 'settings' | 'context' | 'pipeline' | 'playground';
+type View = 'chat' | 'settings' | 'context' | 'pipeline' | 'playground' | 'whatsnew';
 
 export function App() {
-  const { ready, auth, settings } = useStore();
+  const { ready, auth, settings, updateStatus } = useStore();
   const [view, setView] = useState<View>('chat');
+  // Snapshot the "updated from" version when opening What's New — the store clears
+  // the pending flag as soon as that view mounts, so we can't read it back after.
+  const [whatsNewFrom, setWhatsNewFrom] = useState<string | undefined>(undefined);
 
   // Default to a local guest account so the user is always "connected" (shown
   // in Settings) — no forced sign-in. Google is an optional upgrade.
@@ -82,13 +86,21 @@ export function App() {
   if (view === 'playground') {
     return <Playground onBack={() => setView('chat')} />;
   }
+  if (view === 'whatsnew') {
+    return <WhatsNew previousVersion={whatsNewFrom} onBack={() => setView('chat')} />;
+  }
   return (
     <Chat
       settings={settings}
+      updateStatus={updateStatus}
       onOpenSettings={() => setView('settings')}
       onOpenContext={() => setView('context')}
       onOpenPipeline={() => setView('pipeline')}
       onOpenPlayground={() => setView('playground')}
+      onOpenWhatsNew={() => {
+        setWhatsNewFrom(updateStatus.whatsNew?.previousVersion);
+        setView('whatsnew');
+      }}
     />
   );
 }

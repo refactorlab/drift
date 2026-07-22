@@ -18,8 +18,10 @@ import { readFileSync } from 'node:fs';
 import {
   splitSectionsForSpeech,
   splitIntoBatchesBySentences,
+  splitIntoSentenceUnits,
   alignRawSegments,
   estimateSpokenTokens,
+  endsSentence,
   SAFE_SPOKEN_TOKENS,
   DEFAULT_BATCH_TOKENS,
   type SplitMode,
@@ -165,5 +167,52 @@ describe('splitSectionsForSpeech — the cases a big document dilutes', () => {
       expect(r.index).toBe(i);
       expect(r.slices.join('')).toBe(texts[i]);
     });
+  });
+});
+
+describe('splitSectionsForSpeech — perSentence (the sentence-pause split)', () => {
+  const texts = [
+    'First point about the system. Second point follows here. Third and last one.',
+    'A lone closing sentence.',
+  ];
+
+  it('emits one batch PER SENTENCE, each a real sentence end', () => {
+    const result = splitSectionsForSpeech(texts, 'sentence', DEFAULT_BATCH_TOKENS, { perSentence: true });
+    expect(result[0].batches).toHaveLength(3); // three sentences → three batches
+    expect(result[1].batches).toHaveLength(1);
+    for (const r of result) for (const b of r.batches) expect(endsSentence(b)).toBe(true);
+  });
+
+  it('composes splitIntoSentenceUnits per section (no forked logic)', () => {
+    const result = splitSectionsForSpeech(texts, 'sentence', DEFAULT_BATCH_TOKENS, { perSentence: true });
+    result.forEach((r, i) => expect(r.batches).toEqual(splitIntoSentenceUnits(texts[i], DEFAULT_BATCH_TOKENS)));
+  });
+
+  it('stays LOSSLESS per section and globally, and never straddles', () => {
+    const result = splitSectionsForSpeech(texts, 'sentence', DEFAULT_BATCH_TOKENS, { perSentence: true });
+    result.forEach((r, i) => expect(r.slices.join('')).toBe(texts[i]));
+    expect(result.flatMap((r) => r.slices).join('')).toBe(texts.join(''));
+    expect(straddleCount(texts, result.flatMap((r) => r.slices))).toBe(0);
+  });
+
+  it('yields strictly more batches than packed mode on multi-sentence sections', () => {
+    const packed = splitSectionsForSpeech(texts, 'sentence', DEFAULT_BATCH_TOKENS);
+    const per = splitSectionsForSpeech(texts, 'sentence', DEFAULT_BATCH_TOKENS, { perSentence: true });
+    const count = (r: ReturnType<typeof splitSectionsForSpeech>) => r.reduce((n, s) => n + s.batches.length, 0);
+    expect(count(per)).toBeGreaterThan(count(packed));
+  });
+
+  it('a fully-silent section still contributes no batch and one soundless slice', () => {
+    const withSilent = ['Intro here.', '\n\n---\n\n', 'Outro here.'];
+    const [, mid] = splitSectionsForSpeech(withSilent, 'sentence', DEFAULT_BATCH_TOKENS, { perSentence: true });
+    expect(mid.batches).toEqual([]);
+    expect(mid.slices).toEqual(['\n\n---\n\n']);
+  });
+
+  it('is lossless in every split mode with perSentence on', () => {
+    for (const mode of ['char', 'token', 'sentence'] as SplitMode[]) {
+      const result = splitSectionsForSpeech(texts, mode, undefined, { perSentence: true });
+      result.forEach((r, i) => expect(r.slices.join(''), mode).toBe(texts[i]));
+    }
   });
 });

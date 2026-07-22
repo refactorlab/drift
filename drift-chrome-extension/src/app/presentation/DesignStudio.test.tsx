@@ -48,12 +48,19 @@ function mount(over: Partial<React.ComponentProps<typeof DesignStudio>> = {}) {
 
 // The footer relabels itself to signal pending work: Apply → "Apply changes",
 // Cancel → "Discard". Match either so these read as intent, not as copy.
-/** The modal opens on Style now; layout choices live one tab over. Naming this
- *  keeps the tests reading as intent ("go to layouts") rather than as a stray
- *  click, and means a future tab reshuffle is a one-line fix here. */
+/** The modal opens on the Content tab; layout choices live a few tabs over.
+ *  Naming this keeps the tests reading as intent ("go to layouts") rather than
+ *  as a stray click, and means a future tab reshuffle is a one-line fix here. */
 function goToLayouts() {
   fireEvent.click(screen.getByRole('tab', { name: /Layout/i }));
 }
+
+// Scope switches. The editor now DEFAULTS to the clicked slide's scope, so any
+// test that means to change the whole DECK must switch there first — `toDeck()`
+// makes that intent explicit. `toSlideScope()` reads as "be explicit we're at
+// slide scope" (clicking the already-active scope is a harmless no-op).
+const toDeck = () => fireEvent.click(screen.getByRole('tab', { name: /Whole deck/i }));
+const toSlideScope = () => fireEvent.click(screen.getByRole('tab', { name: /Slide \d+ only/i }));
 
 const applyBtn = () => screen.getByRole('button', { name: /^Apply( changes)?$/ });
 const apply = () => fireEvent.click(applyBtn());
@@ -62,9 +69,13 @@ const dismiss = () => fireEvent.click(screen.getByRole('button', { name: /^(Canc
 describe('DesignStudio', () => {
   afterEach(() => cleanup());
 
-  it('opens on deck scope with Apply disabled until something changes', () => {
+  it("opens on the CLICKED SLIDE's scope by default, Apply disabled until something changes", () => {
+    // The editor is opened per-slide (from "Edit slide"), so the expected first
+    // move is to change THAT slide — the scope switch defaults to it, not the
+    // deck. This is the behaviour the whole file's routing hangs off.
     mount();
-    expect(screen.getByRole('tab', { name: /Whole deck/i }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: /Slide 3 only/i }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: /Whole deck/i }).getAttribute('aria-selected')).toBe('false');
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -73,8 +84,30 @@ describe('DesignStudio', () => {
     expect(screen.getByRole('tab', { name: /Slide 3 only/i })).toBeTruthy();
   });
 
+  it('switching to Whole deck selects it, so edits can target the whole deck', () => {
+    mount();
+    toDeck();
+    expect(screen.getByRole('tab', { name: /Whole deck/i }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: /Slide 3 only/i }).getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('a design change at the DEFAULT scope pins the slide, leaving the deck untouched', () => {
+    // Without touching the scope switch at all, a layout pick must land in the
+    // slide's overrides (not the deck theme) — proving the default really is
+    // slide scope end to end, from mount through onApply.
+    const { onApply } = mount();
+    goToLayouts();
+    fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
+    apply();
+
+    const [theme, overrides] = onApply.mock.calls[0];
+    expect(overrides.layout).toBe('comparison');
+    expect(theme.layoutMode).toBe(DEFAULT_THEME.layoutMode); // deck untouched
+  });
+
   it('writes a template choice to the DECK theme at deck scope', () => {
     const { onApply } = mount();
+    toDeck();
     goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     apply();
@@ -85,8 +118,9 @@ describe('DesignStudio', () => {
   });
 
   it('writes a template choice to the SLIDE overrides at slide scope', () => {
+    // Slide scope is the default; being explicit keeps the intent legible.
     const { onApply } = mount();
-    fireEvent.click(screen.getByRole('tab', { name: /Slide 3 only/i }));
+    toSlideScope();
     goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Process flow/i }));
     apply();
@@ -112,6 +146,7 @@ describe('DesignStudio', () => {
 
   it('applies a colour theme preset at deck scope', () => {
     const { onApply } = mount();
+    toDeck();
     fireEvent.click(screen.getByRole('tab', { name: /Colours/i }));
     fireEvent.click(screen.getByRole('button', { name: /Minimal Light/i }));
     apply();
@@ -119,6 +154,16 @@ describe('DesignStudio', () => {
     const [theme] = onApply.mock.calls[0];
     expect(theme.presetId).toBe('minimal-light');
     expect(theme.background).toBe('#f8fafc');
+  });
+
+  it('hides deck-wide colour presets at slide scope, showing them once on Whole deck', () => {
+    // A palette preset is a deck decision; at the default slide scope it must not
+    // be offered (only per-slide fine-tuning is). Switching to Whole deck reveals it.
+    mount();
+    fireEvent.click(screen.getByRole('tab', { name: /Colours/i }));
+    expect(screen.queryByRole('button', { name: /Minimal Light/i })).toBeNull();
+    toDeck();
+    expect(screen.getByRole('button', { name: /Minimal Light/i })).toBeTruthy();
   });
 
   it('scopes an accent colour to the slide when slide scope is active', () => {
@@ -137,6 +182,7 @@ describe('DesignStudio', () => {
 
   it('sets a transition at deck scope', () => {
     const { onApply } = mount();
+    toDeck();
     fireEvent.click(screen.getByRole('tab', { name: /Motion/i }));
     fireEvent.click(screen.getByRole('button', { name: /^Zoom in$/ }));
     apply();
@@ -149,8 +195,11 @@ describe('DesignStudio', () => {
     const { onApply } = mount({ slide: pinned });
     fireEvent.click(screen.getByRole('tab', { name: /Slide 3 only/i }));
     fireEvent.click(screen.getByRole('tab', { name: /Motion/i }));
-    // Exact match: "Follow deck again" (un-pin the whole slide) also exists.
-    fireEvent.click(screen.getByRole('button', { name: /^Follow deck$/ }));
+    // The Motion tab now carries several "Follow deck" affordances (transition,
+    // reveal, and the motion-feel reset). The FIRST in the DOM is the transition
+    // group's, which is the one this asserts. ("Follow deck again" — un-pin the
+    // whole slide — lives in the preview and doesn't match the exact name.)
+    fireEvent.click(screen.getAllByRole('button', { name: /^Follow deck$/ })[0]);
     apply();
 
     expect(onApply.mock.calls[0][1].transition).toBeUndefined();
@@ -185,18 +234,30 @@ describe('DesignStudio', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it('tells the user branding is deck-wide when on slide scope', () => {
+  it('tells the user media is deck-wide when on the default slide scope', () => {
+    // Slide scope is the default; Media (logo + background) is deck-wide, so it
+    // must say so and point at Whole deck rather than silently doing nothing.
     mount();
-    fireEvent.click(screen.getByRole('tab', { name: /Slide 3 only/i }));
-    fireEvent.click(screen.getByRole('tab', { name: /Branding/i }));
-    expect(screen.getByText(/Branding is deck-wide/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /Media/i }));
+    expect(screen.getByText(/deck-wide/i)).toBeTruthy();
+    // And it becomes editable once you switch to Whole deck.
+    toDeck();
+    expect(screen.getByRole('button', { name: /background image/i })).toBeTruthy();
+  });
+
+  it('tells the user visual style is deck-wide when on the default slide scope', () => {
+    mount();
+    fireEvent.click(screen.getByRole('tab', { name: /Style/i }));
+    expect(screen.getByText(/deck-wide/i)).toBeTruthy();
   });
 
   it('explains what the active scope will affect', () => {
     mount();
-    expect(screen.getByText(/Applies everywhere/i)).toBeTruthy();
-    fireEvent.click(screen.getByRole('tab', { name: /Slide 3 only/i }));
+    // Default (slide) scope: this slide currently follows the deck until pinned.
     expect(screen.getByText(/currently follows the deck/i)).toBeTruthy();
+    // Whole deck scope: applies everywhere except individually-pinned slides.
+    toDeck();
+    expect(screen.getByText(/Applies everywhere/i)).toBeTruthy();
   });
 });
 
@@ -245,8 +306,10 @@ describe('DesignStudio — pending-change signalling', () => {
 
   it('compares by VALUE — re-picking the current template is not a change', () => {
     // layoutMode starts at 'auto'; choosing Auto again must stay clean. The old
-    // identity check treated every click as a change.
+    // identity check treated every click as a change. "Auto · per section" is a
+    // deck-scope control, so switch there first.
     mount();
+    toDeck();
     goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Auto · per section/i }));
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
@@ -254,6 +317,7 @@ describe('DesignStudio — pending-change signalling', () => {
 
   it('goes back to clean when a change is reverted', () => {
     mount();
+    toDeck();
     goToLayouts();
     fireEvent.click(screen.getByRole('button', { name: /Comparison/i }));
     expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
@@ -336,15 +400,20 @@ describe('DesignStudio — focus is contained and handed back', () => {
   });
 });
 
-// ── Background image (Branding tab) ──────────────────────────────────────────
+// ── Background image (Media tab) ─────────────────────────────────────────────
 // The upload's dimension validation is unit-tested in slideBackground.test.ts;
 // here we cover the UI wiring around it, none of which needs a real image decode.
 describe('DesignStudio — background image', () => {
   afterEach(() => cleanup());
 
-  const goToBranding = () => fireEvent.click(screen.getByRole('tab', { name: /Branding/i }));
+  // Media (logo + background) is a deck-wide decision, so reach it from the deck
+  // scope — the editor now opens on the current slide's scope by default.
+  const goToBranding = () => {
+    fireEvent.click(screen.getByRole('tab', { name: /Whole deck/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Media/i }));
+  };
 
-  it('offers a background drop zone on the Branding tab', () => {
+  it('offers a background drop zone on the Media tab', () => {
     mount();
     goToBranding();
     expect(screen.getByRole('button', { name: /background image/i })).toBeTruthy();
@@ -397,16 +466,189 @@ describe('DesignStudio — colour effect', () => {
 
   it('applies the chosen effect to the deck theme', () => {
     const { onApply } = mount();
+    toDeck();
     goToColours();
     fireEvent.click(screen.getByRole('button', { name: /Drift/ }));
     fireEvent.click(screen.getByRole('button', { name: /^Apply( changes)?$/ }));
     expect(onApply.mock.calls[0][0].colorEffectId).toBe('drift');
   });
 
-  it('shows the effect only at deck scope — a per-slide wash reads as a glitch', () => {
-    mount();
-    fireEvent.click(screen.getByRole('tab', { name: /Slide 1 only|This slide|Slide \d+ only/i }));
+  it('lets a single slide pin its own colour effect', () => {
+    const { onApply } = mount();
+    fireEvent.click(screen.getByRole('tab', { name: /Slide \d+ only/i }));
     goToColours();
-    expect(screen.queryByRole('button', { name: /Drift/ })).toBeNull();
+    // The wash is available per-slide now, with a Follow-deck clear alongside it.
+    expect(screen.getByRole('button', { name: /^Follow deck$/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Drift/ }));
+    apply();
+    expect(onApply.mock.calls[0][1].colorEffectId).toBe('drift');
+  });
+
+  it('clears a per-slide effect back to the deck with Follow deck', () => {
+    const pinned: TimedSlide = { ...slide, overrides: { colorEffectId: 'drift' } };
+    const { onApply } = mount({ slide: pinned });
+    fireEvent.click(screen.getByRole('tab', { name: /Slide \d+ only/i }));
+    goToColours();
+    fireEvent.click(screen.getByRole('button', { name: /^Follow deck$/ }));
+    apply();
+    expect(onApply.mock.calls[0][1].colorEffectId).toBeUndefined();
+  });
+});
+
+// Background/accent + transition were always per-slide; these lock in the newly
+// added ones — text colour (Colours) and the motion "feel" (Motion) — so a single
+// slide can be fully re-coloured and re-timed, and cleared back to the deck.
+describe('DesignStudio — per-slide colour & motion', () => {
+  afterEach(() => cleanup());
+  const toSlide = () => fireEvent.click(screen.getByRole('tab', { name: /Slide \d+ only/i }));
+  const toTab = (name: RegExp) => fireEvent.click(screen.getByRole('tab', { name }));
+
+  it('pins a single slide’s text colour', () => {
+    const { onApply } = mount();
+    toSlide();
+    toTab(/Colours/i);
+    const text = screen.getByText('Text').parentElement!.querySelector('input[type=color]') as HTMLInputElement;
+    fireEvent.change(text, { target: { value: '#00ff00' } });
+    apply();
+    expect(onApply.mock.calls[0][1].foreground).toBe('#00ff00');
+  });
+
+  it('clears a single slide’s motion feel back to the deck', () => {
+    // Pre-pinned so the reset has something to remove; the motion "Follow deck"
+    // is the LAST of the tab's Follow-deck controls (after transition + reveal).
+    const pinned: TimedSlide = {
+      ...slide,
+      overrides: { revealMode: 'instant', staggerFrames: 2, spring: { stiffness: 200, damping: 10, mass: 0.6 } },
+    };
+    const { onApply } = mount({ slide: pinned });
+    toSlide();
+    toTab(/Motion/i);
+    const clears = screen.getAllByRole('button', { name: /^Follow deck$/ });
+    fireEvent.click(clears[clears.length - 1]);
+    apply();
+    const ov = onApply.mock.calls[0][1];
+    expect(ov.revealMode).toBeUndefined();
+    expect(ov.staggerFrames).toBeUndefined();
+    expect(ov.spring).toBeUndefined();
+  });
+});
+
+// The modal is now the unified slide EDITOR: a Content tab (default) edits the
+// on-screen text live, applied as a third onApply argument; a bridge routes to
+// the Narration tab for the SPOKEN script (which re-voices via TTS + realigns).
+describe('DesignStudio — content editing (unified editor)', () => {
+  afterEach(() => cleanup());
+
+  it('opens on Content and applies an edited title as a content patch', () => {
+    const { onApply } = mount();
+    fireEvent.change(screen.getByDisplayValue('Access Control'), { target: { value: 'Rewritten title' } });
+    apply();
+    expect(onApply.mock.calls[0][2]?.title).toBe('Rewritten title');
+  });
+
+  it('edits a bullet and applies it', () => {
+    const { onApply } = mount();
+    fireEvent.change(screen.getByDisplayValue('Enforce MFA everywhere.'), {
+      target: { value: 'Enforce MFA for admins.' },
+    });
+    apply();
+    expect(onApply.mock.calls[0][2]?.bullets).toEqual(['Rotate keys every 90 days.', 'Enforce MFA for admins.']);
+  });
+
+  it('sends NO content patch when only the design changed', () => {
+    const { onApply } = mount();
+    fireEvent.click(screen.getByRole('tab', { name: /Motion/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Zoom in/i }));
+    apply();
+    expect(onApply.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('bridges to the narration editor for the spoken script', () => {
+    const onEditNarration = vi.fn();
+    mount({ onEditNarration });
+    fireEvent.click(screen.getByRole('button', { name: /Edit narration/i }));
+    expect(onEditNarration).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an Audio tab that renders the narration (TTS) panel in the same editor', () => {
+    mount({ narrationPanel: <div data-testid="narr">audio editor</div> });
+    expect(screen.queryByTestId('narr')).toBeNull(); // not mounted until selected
+    fireEvent.click(screen.getByRole('tab', { name: /Audio/i }));
+    expect(screen.getByTestId('narr')).toBeTruthy();
+  });
+
+  it('routes the Content → narration bridge to the in-editor Audio tab', () => {
+    mount({ narrationPanel: <div data-testid="narr">audio editor</div> });
+    // Opens on Content; the bridge switches to Audio within the same modal.
+    fireEvent.click(screen.getByRole('button', { name: /Edit narration/i }));
+    expect(screen.getByTestId('narr')).toBeTruthy();
+  });
+
+  it('hides the Audio tab when no narration panel is supplied', () => {
+    mount();
+    expect(screen.queryByRole('tab', { name: /^Audio$/i })).toBeNull();
+  });
+
+  it('hides Content and Audio at Whole deck scope — they belong to one slide', () => {
+    mount({ narrationPanel: <div data-testid="narr">audio</div> });
+    // Slide scope (the default): both slide-only tabs are present.
+    expect(screen.getByRole('tab', { name: /^Content$/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Audio$/i })).toBeTruthy();
+    // Whole deck: a deck has no single slide's words or narration, so they go —
+    // leaving the deck-wide menu (Style, Layout, Colours, Motion, Media).
+    fireEvent.click(screen.getByRole('tab', { name: /Whole deck/i }));
+    expect(screen.queryByRole('tab', { name: /^Content$/i })).toBeNull();
+    expect(screen.queryByRole('tab', { name: /^Audio$/i })).toBeNull();
+    expect(screen.getByRole('tab', { name: /^Style$/i })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: /^Media$/i })).toBeTruthy();
+  });
+
+  it('redirects off Content to Style when switching to Whole deck (no blank body)', () => {
+    mount();
+    // Opens on Content at slide scope.
+    expect(screen.getByRole('tab', { name: /^Content$/i }).getAttribute('aria-selected')).toBe('true');
+    // Switching to Whole deck drops Content, so the editor lands on Style with a
+    // populated panel rather than showing nothing.
+    fireEvent.click(screen.getByRole('tab', { name: /Whole deck/i }));
+    expect(screen.getByRole('tab', { name: /^Style$/i }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText(/Sets the texture, shapes and type/i)).toBeTruthy();
+  });
+
+  // Regression: the preview must render the DRAFT logo, so a logo that is set
+  // shows a draggable box on the Media tab. Before the fix the modal only saw
+  // the parent's committed bitmap, so a freshly-added logo was invisible and had
+  // nothing to drag or resize.
+  describe('logo placement', () => {
+    const fakeLogo = () => ({ width: 300, height: 60 }) as HTMLImageElement;
+    // Media is deck-wide; switch to the deck scope before opening the tab.
+    const goToBranding = () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Whole deck/i }));
+      fireEvent.click(screen.getByRole('tab', { name: /Media/i }));
+    };
+
+    it('shows a draggable grab box when an image logo is present', () => {
+      mount({ theme: { ...DEFAULT_THEME, logoImage: 'data:image/png;base64,AAAA' }, logo: fakeLogo() });
+      goToBranding();
+      expect(document.querySelector('.pv-logo-grab')).toBeTruthy();
+      expect(screen.getByRole('slider', { name: /Resize logo/i })).toBeTruthy();
+    });
+
+    it('offers eight named anchors plus a custom cell', () => {
+      mount({ theme: { ...DEFAULT_THEME, logoText: 'ACME' } });
+      goToBranding();
+      const group = screen.getByRole('group', { name: /Logo position/i });
+      expect(group.querySelectorAll('button').length).toBe(9);
+      expect(screen.getByRole('button', { name: /Custom placement/i })).toBeTruthy();
+    });
+
+    it('writes the chosen anchor and logo size to the deck theme', () => {
+      const { onApply } = mount({ theme: { ...DEFAULT_THEME, logoText: 'ACME' } });
+      goToBranding();
+      fireEvent.click(screen.getByRole('button', { name: /Bottom centre/i }));
+      fireEvent.change(screen.getByRole('slider'), { target: { value: '2' } });
+      apply();
+      expect(onApply.mock.calls[0][0].logoPosition).toBe('bottom-center');
+      expect(onApply.mock.calls[0][0].logoScale).toBe(2);
+    });
   });
 });

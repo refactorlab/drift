@@ -12,6 +12,8 @@ import { KOKORO_VOICE_SID, DEFAULT_VOICE } from '../core/ttsProvider';
 import { GoogleIcon } from './GoogleIcon';
 import { getHistory, clearHistoryForPr, type ScanRecord } from '../state/scanHistory';
 import { removeSpokenAudioForUrl } from '../state/spokenAudio';
+import { currentVersion } from '../core/changelog';
+import { patchUpdateStatus } from '../state/updateStatus';
 
 // The live-scan engine dependency: shows the acquired wasm version + source.
 //   • "Check for update" re-verifies the BUNDLED build (the store-compliant
@@ -614,6 +616,55 @@ function SavedScans() {
 
 // Account + preferences. Writes straight through to chrome.storage; the store
 // subscription re-renders the rest of the app.
+// Extension version + a manual "check now". Chrome already auto-updates from the
+// Web Store on its own schedule (startup + every few hours, applied only when the
+// extension is idle), so this is a nudge, not the primary path: requestUpdateCheck
+// asks Chrome to look now. If it finds one, onUpdateAvailable fires in the SW and
+// the header banner offers a reload; otherwise we just report "up to date".
+function UpdatesRow() {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  async function check() {
+    setBusy(true);
+    setNote(null);
+    void patchUpdateStatus({ lastCheckedAt: Date.now() });
+    try {
+      const res = await chrome.runtime.requestUpdateCheck?.();
+      const status = res?.status;
+      setNote(
+        status === 'update_available'
+          ? 'Update found — a reload prompt will appear.'
+          : status === 'throttled'
+            ? 'Checked too often — try again shortly.'
+            : 'You’re on the latest version.',
+      );
+    } catch {
+      // Not available when running unpacked / sideloaded (no Web Store channel).
+      setNote('Update checks run only for the Web Store build.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="section-title">Updates</div>
+      <div className="row" style={{ borderBottom: 'none' }}>
+        <div className="grow">
+          <div className="label">Version {currentVersion()}</div>
+          <div className="hint">
+            {note ?? 'Chrome updates this extension automatically. Check now to look right away.'}
+          </div>
+        </div>
+        <button className="btn ghost" onClick={() => void check()} disabled={busy}>
+          {busy ? 'Checking…' : 'Check for updates'}
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function Settings({
   auth,
   settings,
@@ -693,6 +744,8 @@ export function Settings({
             Clear all
           </button>
         </div>
+
+        <UpdatesRow />
       </div>
     </div>
   );

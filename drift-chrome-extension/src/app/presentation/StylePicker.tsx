@@ -18,6 +18,7 @@ import { VISUAL_STYLES, AUTO_STYLE_ID, getVisualStyle, type VisualStyle } from '
 import { applyVisualStyle, matchesVisualStyle, type DeckTheme } from '../../core/slideTheme';
 import type { TimedSlide } from '../../core/slideRender';
 import { SlideThumb } from './SlideThumb';
+import { SparkleIcon, PencilIcon } from '../../ui/icons';
 
 /** A stand-in slide for the pre-build picker: enough content that every layout
  *  and every backdrop has something to show, short enough to read at 148px. */
@@ -102,7 +103,7 @@ export function StylePicker({
         onClick={onChooseAuto}
       >
         <span className="pv-style-auto-mark" aria-hidden>
-          ✦
+          <SparkleIcon size={18} />
         </span>
         <span className="pv-style-name">Auto-select</span>
         <span className="pv-style-blurb">
@@ -124,7 +125,7 @@ export function StylePicker({
           onClick={onChooseCustom}
         >
           <span className="pv-style-auto-mark" aria-hidden>
-            ✎
+            <PencilIcon size={17} />
           </span>
           <span className="pv-style-name">Custom</span>
           <span className="pv-style-blurb">{isCustom ? 'Your own colours' : 'Choose your own'}</span>

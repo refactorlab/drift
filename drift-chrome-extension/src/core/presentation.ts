@@ -21,8 +21,12 @@
 
 import type { BrainRuntime } from './brainRuntime';
 import type { ChatTurn } from './chatContext';
-import { truncateToTokens } from './chatContext';
+import { estimateTokens, truncateToTokens } from './chatContext';
 import type { MarkdownSection } from './markdownSections';
+// Type-only (erased at compile) so the presentation ↔ slideTheme dependency stays
+// a pure type cycle with no runtime edge — SlideOverrides borrows the deck's
+// motion vocabulary so a per-slide value and its deck fallback share one type.
+import type { RevealMode, SpringConfig } from './slideTheme';
 import { GenerationGovernor, passthroughGovernor } from './generationGovernor';
 
 /** The visual arrangements the renderer knows how to draw. */
@@ -225,6 +229,16 @@ export interface SlideOverrides {
   transition?: TransitionType;
   background?: string;
   accent?: string;
+  /** Per-slide text colour. Falls back to the deck's foreground when unset. */
+  foreground?: string;
+  /** Per-slide colour effect id. Unset = follow the deck; 'none' pins "no wash". */
+  colorEffectId?: string;
+  /** Per-slide motion "feel" — how element entrances are timed and how the spring
+   *  moves. Each falls back to the deck value when unset, so a slide follows the
+   *  deck until the user pins one of these individually. */
+  revealMode?: RevealMode;
+  staggerFrames?: number;
+  spring?: SpringConfig;
 }
 
 /** A slide before timing is known. */
@@ -300,6 +314,51 @@ function iconWordFrom(text: string, fallback = 'circle'): string {
     .filter((w) => w.length > 3 && !STOP_WORDS.has(w));
   if (!words.length) return fallback;
   return words.sort((a, b) => b.length - a.length)[0];
+}
+
+/**
+ * The section's body as candidate bullet strings: real list items when there are
+ * ≥2, otherwise the body prose split into sentences — decoration stripped, each
+ * clipped to length, and the tiny fragments dropped. The section's own heading
+ * line is excluded, so a heading with no body yields NOTHING.
+ *
+ * An empty result is therefore meaningful, not a failure: it is the signal that
+ * the section is a pure DIVIDER (see {@link isDividerSection}). Kept as one helper
+ * so the deterministic slide and the divider test read the section identically.
+ */
+function bodyBullets(section: Pick<MarkdownSection, 'text' | 'title'>): string[] {
+  const body = contentLines(section).filter((l) => l !== stripMarkdown(section.title));
+  const listItems = section.text
+    .split('\n')
+    .filter((l) => /^\s*([-*+]|\d+[.)])\s+/.test(l))
+    .map(stripMarkdown)
+    .filter(Boolean);
+  const source = listItems.length >= 2 ? listItems : body.flatMap((l) => l.split(/(?<=[.!?])\s+/)).filter(Boolean);
+  return source
+    .map((b) => clip(b, MAX_BULLET_CHARS))
+    .filter((b) => b.length > 2)
+    .slice(0, MAX_BULLETS);
+}
+
+/**
+ * A section that is only a heading (or headings) with no body prose or list items
+ * — a pure DIVIDER, e.g. a bare `**SECTION 1 …**` banner whose actual content
+ * starts in the next subsection and gets split off by the token budget. It carries
+ * NO facts to write a slide from, which is why both slide paths special-case it:
+ *
+ *   • {@link deterministicSlide} renders it as a point-free `section-break`, and
+ *   • {@link generateSlides} does NOT hand it to the brain.
+ *
+ * The second point is the load-bearing one. {@link slideSchema} requires a
+ * non-empty `bullets` array and WebLLM enforces that with a grammar, so a divider
+ * handed to the model CANNOT come back point-free — the model is forced to fill
+ * the array, and with only a title to ground on a small model invents generic
+ * filler that belongs to no document (the "robust security measures / faster load
+ * times" bullets that appeared on a cannabis-retail handbook's title divider). No
+ * prompt wording fixes a grammar-forced field; the one reliable fix is to not ask.
+ */
+export function isDividerSection(section: Pick<MarkdownSection, 'text' | 'title'>): boolean {
+  return bodyBullets(section).length === 0;
 }
 
 /** Layout guess from the SHAPE of the content — the same signal we ask the brain
@@ -395,7 +454,12 @@ export function resolveLayout(
   return fallback;
 }
 
-export const MAX_BULLETS = 4;
+// Up to twelve points on a slide. Every layout places all of them at once,
+// shrinking type and growing its grid to fit (see slideRender's fitFont /
+// arrangeGrid) — so the cap is a UX ceiling on density, not a rendering limit.
+// The prompt-size, schema, per-chunk slice, downsample and render caps all read
+// this one constant, so this is the only number to move.
+export const MAX_BULLETS = 12;
 const MAX_BULLET_CHARS = 120;
 const MAX_TITLE_CHARS = 70;
 const MAX_HEADLINE_CHARS = 130;
@@ -406,25 +470,38 @@ const MAX_HEADLINE_CHARS = 130;
  */
 export function deterministicSlide(section: MarkdownSection, index: number): Slide {
   const lines = contentLines(section);
+  const body = lines.filter((l) => l !== stripMarkdown(section.title));
   const title = clip(
     stripMarkdown(section.title) || section.headingPath[section.headingPath.length - 1] || lines[0] || `Section ${index + 1}`,
     MAX_TITLE_CHARS,
   );
 
   // Bullets: prefer real list items; otherwise fall back to sentences so a wall
-  // of prose still yields readable points instead of one giant paragraph.
-  const body = lines.filter((l) => l !== stripMarkdown(section.title));
-  const listItems = section.text
-    .split('\n')
-    .filter((l) => /^\s*([-*+]|\d+[.)])\s+/.test(l))
-    .map(stripMarkdown)
-    .filter(Boolean);
-  const source = listItems.length >= 2 ? listItems : body.flatMap((l) => l.split(/(?<=[.!?])\s+/)).filter(Boolean);
+  // of prose still yields readable points instead of one giant paragraph. Empty
+  // ⇒ the section is a heading with no body (a divider) — handled next.
+  const bullets = bodyBullets(section);
 
-  const bullets = source
-    .map((b) => clip(b, MAX_BULLET_CHARS))
-    .filter((b) => b.length > 2)
-    .slice(0, MAX_BULLETS);
+  // A heading with no body of its own is a DIVIDER: the title IS the whole slide.
+  // Render it as a point-free `section-break` (layoutSectionBreak no-ops empty
+  // bullets, so its calm holds) rather than echoing the title into the headline
+  // AND a lone title-bullet. generateSlides also skips the brain for it — with no
+  // facts to ground on the grammar-forced bullets array becomes invention (see
+  // isDividerSection). This is the fix for fabricated bullets on a title divider.
+  if (!bullets.length) {
+    return {
+      index,
+      sectionIndex: section.index,
+      title,
+      headline: '',
+      bullets: [],
+      iconKeywords: [iconWordFrom(title, 'presentation')],
+      layout: 'section-break',
+      headingPath: section.headingPath,
+      sourceText: section.text,
+      fromBrain: false,
+      overrides: {},
+    };
+  }
 
   const headline = clip(body[0] ?? title, MAX_HEADLINE_CHARS);
 
@@ -433,7 +510,7 @@ export function deterministicSlide(section: MarkdownSection, index: number): Sli
     sectionIndex: section.index,
     title,
     headline,
-    bullets: bullets.length ? bullets : [clip(headline, MAX_BULLET_CHARS)],
+    bullets,
     iconKeywords: [iconWordFrom(title, 'presentation'), ...bullets.map((b) => iconWordFrom(b))],
     layout: layoutFor(bullets, index),
     headingPath: section.headingPath,
@@ -521,9 +598,113 @@ export function buildSlideSystemPrompt(style?: { tone: string; name: string; pre
   return `${SYSTEM_BASE}\nVoice: ${style.tone}. Wording only — never a claim the section does not make.`;
 }
 
-function userPrompt(section: MarkdownSection): string {
+function userPrompt(
+  section: Pick<MarkdownSection, 'headingPath'>,
+  chunkText: string,
+  part?: { index: number; total: number },
+): string {
   const crumb = section.headingPath.length ? `Heading path: ${section.headingPath.join(' › ')}\n` : '';
-  return `${crumb}Section markdown:\n"""\n${truncateToTokens(section.text, GROUND_TOKENS)}\n"""\n\nReturn the slide JSON.`;
+  // When a section is read in several chunks, tell the model so — it writes a
+  // slide for THIS part, and the parts are merged into one slide afterwards. This
+  // keeps each call honest about the material it can actually see.
+  const partNote =
+    part && part.total > 1
+      ? `This is part ${part.index} of ${part.total} of one section; write a slide for THIS part — the parts are merged into a single slide afterwards.\n`
+      : '';
+  return `${crumb}${partNote}Section markdown:\n"""\n${chunkText}\n"""\n\nReturn the slide JSON.`;
+}
+
+// ── Reading a big section in full: chunk → write each → merge ─────────────────
+//
+// The writer grounds on GROUND_TOKENS of text per call, which is a fraction of a
+// coarse-granularity section (or any long one). Truncating to the head threw away
+// everything past it, so a slide silently represented only a section's opening.
+// Instead the section is READ IN FULL across several grounded calls — one slide
+// JSON per chunk — which `mergeSlideContents` recombines into the ONE slide the
+// section owns. 1 slide = 1 section; the chunks are only how we fit the model.
+
+/** The most chunks one section is split into, to bound calls (and heat) for a
+ *  pathologically large section. Beyond this the tail is folded into the last
+ *  chunk rather than spawning unbounded calls. */
+const MAX_WRITER_CHUNKS = 6;
+
+/** Pack whole words into runs each ≤ maxTokens — the last-resort splitter for a
+ *  "sentence" with no internal punctuation to break on. Lossless over words. */
+function sliceByWords(text: string, maxTokens: number): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    const cand = cur ? `${cur} ${w}` : w;
+    if (cur && estimateTokens(cand) > maxTokens) {
+      out.push(cur);
+      cur = w;
+    } else {
+      cur = cand;
+    }
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [text];
+}
+
+/**
+ * Split a section into chunks each within the writer's grounding budget, so a
+ * section too large for the model's context is read IN FULL across several calls
+ * rather than truncated to its head.
+ *
+ * Boundaries are chosen to land somewhere natural: paragraphs first, then
+ * sentences for an oversized paragraph, then whole-word runs for an oversized
+ * sentence — never mid-word. Atoms are then packed greedily in READING ORDER, so
+ * the merged bullets stay in document order and their narration cues stay
+ * monotonic (which is what lets a one-slot layout cycle them in order).
+ *
+ * A section that already fits returns as a SINGLE chunk — the overwhelmingly
+ * common case, for which the writer then makes exactly one call, unchanged.
+ */
+export function chunkForWriter(text: string, maxTokens: number): string[] {
+  const src = text ?? '';
+  if (!src.trim() || estimateTokens(src) <= maxTokens) return [src];
+  const budget = Math.max(1, maxTokens);
+
+  // Atoms each ≤ budget: paragraph → sentence → word-run.
+  const atoms: string[] = [];
+  for (const para of src.split(/\n{2,}/)) {
+    const p = para.trim();
+    if (!p) continue;
+    if (estimateTokens(p) <= budget) {
+      atoms.push(p);
+      continue;
+    }
+    for (const sent of p.split(/(?<=[.!?])\s+/)) {
+      const s = sent.trim();
+      if (!s) continue;
+      if (estimateTokens(s) <= budget) atoms.push(s);
+      else atoms.push(...sliceByWords(s, budget));
+    }
+  }
+
+  // Pack atoms greedily into chunks ≤ budget, preserving order.
+  const chunks: string[] = [];
+  let cur = '';
+  for (const atom of atoms) {
+    const cand = cur ? `${cur}\n\n${atom}` : atom;
+    if (cur && estimateTokens(cand) > budget) {
+      chunks.push(cur);
+      cur = atom;
+    } else {
+      cur = cand;
+    }
+  }
+  if (cur) chunks.push(cur);
+  if (!chunks.length) return [src];
+
+  // Bound the call count: fold any tail beyond the cap into the last chunk. Only
+  // reachable for a single section of thousands of tokens, which the sectioner
+  // does not produce today; the guard keeps a future one from fanning out.
+  if (chunks.length > MAX_WRITER_CHUNKS) {
+    return [...chunks.slice(0, MAX_WRITER_CHUNKS - 1), chunks.slice(MAX_WRITER_CHUNKS - 1).join('\n\n')];
+  }
+  return chunks;
 }
 
 /** Pull the first balanced-looking JSON object out of a reply that may carry
@@ -587,6 +768,109 @@ export function coerceSlideContent(raw: unknown, fallback: Slide): SlideContent 
   };
 }
 
+/** Majority layout across the chunk JSONs; ties break to the FIRST chunk's, so a
+ *  section's arrangement is decided by how most of it reads. */
+function majorityLayout(layouts: SlideLayout[]): SlideLayout {
+  const counts = new Map<SlideLayout, number>();
+  for (const l of layouts) counts.set(l, (counts.get(l) ?? 0) + 1);
+  let best = layouts[0];
+  let bestN = -1;
+  for (const l of layouts) {
+    const n = counts.get(l) ?? 0;
+    if (n > bestN) {
+      best = l;
+      bestN = n; // strict > and in-order scan ⇒ earliest chunk wins a tie
+    }
+  }
+  return best;
+}
+
+/** Downsample `list` to at most `n`, spread EVENLY so the whole span is kept (not
+ *  just the head), preserving order and never repeating an element. */
+function downsampleEven<T>(list: T[], n: number): T[] {
+  if (list.length <= n) return list;
+  if (n <= 1) return list.slice(0, 1);
+  const out: T[] = [];
+  let last = -1;
+  for (let k = 0; k < n; k++) {
+    const idx = Math.round((k * (list.length - 1)) / (n - 1));
+    if (idx !== last) {
+      out.push(list[idx]);
+      last = idx;
+    }
+  }
+  return out;
+}
+
+/** Normalised bullet key for dedup — adjacent chunks overlap, so the same point
+ *  can be written twice; collapse to `[a-z0-9 ]` so near-identical wins are one. */
+function bulletKey(bullet: string): string {
+  return stripMarkdown(bullet).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+/**
+ * Merge the per-chunk slide JSONs of ONE section back into a single SlideContent.
+ * The chunks were only a way to read a big section within the model's context, so
+ * their outputs recombine here — 1 slide = 1 section.
+ *
+ * PRIORITY (deterministic, documented):
+ *   • title    — the first chunk's (it carries the section heading); first non-empty.
+ *   • headline — the first chunk's (it frames the section); first non-empty.
+ *   • layout   — MAJORITY vote across chunks; ties break to the first chunk.
+ *   • bullets  — every chunk's points in READING ORDER, deduped, then downsampled
+ *                EVENLY to MAX_BULLETS so the whole section is represented start to
+ *                end. Reading order keeps the narration cues monotonic, so a
+ *                one-slot layout cycles the points in document order.
+ *   • iconKeywords — the lead keyword from the first chunk, then the keyword paired
+ *                with each KEPT bullet, so icons stay aligned to their points.
+ *
+ * Never throws; a single valid chunk returns unchanged (the common merge is a
+ * no-op), and no valid chunk falls back to the whole-section deterministic slide.
+ */
+export function mergeSlideContents(parts: (SlideContent | null)[], fallback: Slide): SlideContent {
+  const valid = parts.filter((p): p is SlideContent => !!p);
+  if (!valid.length) {
+    return {
+      title: fallback.title,
+      headline: fallback.headline,
+      bullets: fallback.bullets,
+      iconKeywords: fallback.iconKeywords,
+      layout: fallback.layout,
+    };
+  }
+  if (valid.length === 1) return valid[0];
+
+  const title = valid.map((p) => p.title).find((t) => t && t.trim()) || fallback.title;
+
+  // (bullet, keyword) pairs in reading order, deduped so an overlap between two
+  // adjacent chunks does not print a point twice.
+  const seen = new Set<string>();
+  const pairs: { bullet: string; keyword?: string }[] = [];
+  for (const p of valid) {
+    p.bullets.forEach((b, j) => {
+      const key = bulletKey(b);
+      if (!b.trim() || !key || seen.has(key)) return;
+      seen.add(key);
+      pairs.push({ bullet: b, keyword: p.iconKeywords[j + 1] });
+    });
+  }
+  const kept = downsampleEven(pairs, MAX_BULLETS);
+  const bullets = kept.map((k) => k.bullet);
+
+  const headline =
+    valid.map((p) => p.headline).find((h) => h && h.trim()) || bullets[0] || fallback.headline;
+  const lead = valid.map((p) => p.iconKeywords[0]).find(Boolean) ?? fallback.iconKeywords[0];
+  const iconKeywords = [lead, ...kept.map((k) => k.keyword || iconWordFrom(k.bullet))].filter(Boolean) as string[];
+
+  return {
+    title,
+    headline,
+    bullets: bullets.length ? bullets : fallback.bullets,
+    iconKeywords: iconKeywords.length ? iconKeywords : fallback.iconKeywords,
+    layout: majorityLayout(valid.map((p) => p.layout)),
+  };
+}
+
 export interface GenerateSlidesOptions {
   /** Omit to build the deck deterministically (no model, instant, offline). */
   brain?: BrainRuntime | null;
@@ -632,50 +916,111 @@ export async function generateSlides(sections: MarkdownSection[], opts: Generate
   }
 
   const schema = slideSchema();
-  for (let i = 0; i < sections.length; i++) {
-    if (signal?.aborted) break;
-    // Thermal gate BEFORE the (heavy) brain call: blocks while paused, inserts a
-    // cooldown when the shared count crosses the interval. A cancel while paused
-    // or cooling throws AbortError here — treat it exactly like the abort check
-    // above and stop with whatever was written so far.
-    try {
-      await governor.gate(signal);
-    } catch {
-      break;
-    }
-    onProgress?.(i, sections.length, `Writing slide ${i + 1} of ${sections.length}…`);
+  const contentOf = (s: Slide): SlideContent => ({
+    title: s.title,
+    headline: s.headline,
+    bullets: s.bullets,
+    iconKeywords: s.iconKeywords,
+    layout: s.layout,
+  });
 
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      if (signal?.aborted) break;
-      const messages: ChatTurn[] = [
-        { role: 'system', content: system },
-        { role: 'user', content: userPrompt(sections[i]) },
-        // The retry adds an explicit nudge; the schema alone is usually enough,
-        // but Gemini/Ollama enforce it more loosely than WebLLM's grammar.
-        ...(attempt > 0
-          ? [{ role: 'user' as const, content: 'Your last reply was not valid slide JSON. Reply with the JSON object ONLY.' }]
-          : []),
-      ];
+  let stop = false;
+  for (let i = 0; i < sections.length && !stop; i++) {
+    if (signal?.aborted) break;
+
+    // A DIVIDER (a heading with no body) has nothing to write a slide FROM. Keep
+    // its deterministic point-free section-break — already in slides[i] from the
+    // pass above — and DON'T call the brain: the schema forces a non-empty bullets
+    // array (WebLLM enforces it with a grammar), so asking would only make the
+    // model fabricate points from a bare title. See isDividerSection.
+    if (isDividerSection(sections[i])) {
+      onProgress?.(i, sections.length, `Writing slide ${i + 1} of ${sections.length}…`);
+      continue;
+    }
+
+    // Read the whole section, chunked to the grounding budget: one slide JSON per
+    // chunk, merged into the single slide this section owns. A section that fits
+    // is one chunk and one call — identical to before.
+    const chunks = chunkForWriter(sections[i].text, GROUND_TOKENS);
+    onProgress?.(
+      i,
+      sections.length,
+      `Writing slide ${i + 1} of ${sections.length}${chunks.length > 1 ? ` · part 1 of ${chunks.length}` : ''}…`,
+    );
+
+    const parts: SlideContent[] = [];
+    let anyBrain = false;
+
+    for (let c = 0; c < chunks.length; c++) {
+      // Thermal gate BEFORE each (heavy) chunk call. A cancel while paused/cooling
+      // throws here — stop the whole run cleanly, keeping what was written.
       try {
-        const reply = await brain.complete(messages, {
-          signal,
-          maxTokens: OUT_TOKENS,
-          temperature: 0,
-          responseFormat: { type: 'json_object', schema },
-        });
-        const content = coerceSlideContent(salvageJson(reply), slides[i]);
-        if (content) {
-          slides[i] = { ...slides[i], ...content, fromBrain: true };
+        await governor.gate(signal);
+      } catch {
+        stop = true;
+        break;
+      }
+      if (signal?.aborted) {
+        stop = true;
+        break;
+      }
+      if (c > 0) {
+        onProgress?.(i, sections.length, `Writing slide ${i + 1} of ${sections.length} · part ${c + 1} of ${chunks.length}…`);
+      }
+
+      // Each chunk falls back to ITS OWN deterministic content, so a garbled reply
+      // loses that chunk's paraphrase, never the section's material.
+      const chunkFallback = deterministicSlide({ ...sections[i], text: chunks[c] }, i);
+      let written: SlideContent | null = null;
+
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        if (signal?.aborted) {
+          stop = true;
           break;
         }
-      } catch (e) {
-        if (e instanceof DOMException && e.name === 'AbortError') return slides;
-        // Otherwise fall through to the next attempt / the deterministic slide.
+        const messages: ChatTurn[] = [
+          { role: 'system', content: system },
+          { role: 'user', content: userPrompt(sections[i], chunks[c], { index: c + 1, total: chunks.length }) },
+          // The retry adds an explicit nudge; the schema alone is usually enough,
+          // but Gemini/Ollama enforce it more loosely than WebLLM's grammar.
+          ...(attempt > 0
+            ? [{ role: 'user' as const, content: 'Your last reply was not valid slide JSON. Reply with the JSON object ONLY.' }]
+            : []),
+        ];
+        try {
+          const reply = await brain.complete(messages, {
+            signal,
+            maxTokens: OUT_TOKENS,
+            temperature: 0,
+            responseFormat: { type: 'json_object', schema },
+          });
+          const content = coerceSlideContent(salvageJson(reply), chunkFallback);
+          if (content) {
+            written = content;
+            break;
+          }
+        } catch (e) {
+          if (e instanceof DOMException && e.name === 'AbortError') return slides;
+          // Otherwise fall through to the next attempt / this chunk's fallback.
+        }
       }
+
+      if (written) {
+        parts.push(written);
+        anyBrain = true;
+      } else {
+        parts.push(contentOf(chunkFallback));
+      }
+      // Each chunk is a heavy model call = one unit toward the shared cooldown.
+      governor.unitDone();
     }
-    // One slide written (however many retries it took) = one heavy unit toward
-    // the cooldown. Counted regardless of whether the brain or the fallback won.
-    governor.unitDone();
+
+    // Merge the chunk JSONs into the one slide. If NO chunk produced brain text,
+    // keep the whole-section deterministic slide already built above — it read the
+    // ENTIRE section, so it beats a merge of chunk-level deterministic guesses.
+    if (anyBrain) {
+      slides[i] = { ...slides[i], ...mergeSlideContents(parts, slides[i]), fromBrain: true };
+    }
   }
 
   onProgress?.(sections.length, sections.length, 'Slides ready');
@@ -698,4 +1043,112 @@ function applyVariety(slides: Slide[], opts: GenerateSlidesOptions): Slide[] {
     { maxRun: opts.maxLayoutRun, allowed: opts.style?.preferredLayouts },
   );
   return slides.map((s, i) => (s.overrides?.layout ? s : { ...s, layout: spread[i] }));
+}
+
+// ── Refine one slide (the narration editor's "Refine with AI" button) ─────────
+
+/** What {@link refineSlide} produces: the rewritten on-screen slide AND the
+ *  rewritten spoken narration. Kept as two fields on purpose — the UI applies the
+ *  content to the live preview immediately, and QUEUES the narration for Apply
+ *  (which is the only thing that costs a re-synthesis). */
+export interface RefineResult {
+  content: SlideContent;
+  /** The sentences the presenter says — this replaces the section's spoken text
+   *  on Apply and is what gets re-synthesised. */
+  narration: string;
+}
+
+// A SEPARATE prompt from the writer's: this one is given an existing slide and an
+// instruction, and must rewrite BOTH the visible content and the spoken line. It
+// adds one field — `narration` — to the writer's schema so a single call returns
+// everything an edit needs, and keeps the same anti-fabrication rule (an
+// instruction changes wording/emphasis, never invents facts the slide lacked).
+const REFINE_SYSTEM = [
+  'Rewrite ONE slide and its spoken narration to follow the user instruction. Reply with JSON only, no prose or fences.',
+  '{"title":str,"headline":str,"bullets":[str],"iconKeywords":[str],"shape":str,"narration":str}',
+  'title: <=6 words, Title Case. headline: one sentence on why it matters.',
+  `bullets: 1-${MAX_BULLETS}, <=14 words, no dashes.`,
+  'iconKeywords: one concrete noun per bullet plus one for the slide.',
+  `shape: ${SLIDE_SHAPES.join('|')}`,
+  'narration: the sentences the presenter SAYS aloud for this slide — natural speech, not bullet fragments.',
+  'Apply the instruction. Keep every fact from the current slide unless the instruction changes it. Invent no numbers, names, or claims.',
+].join('\n');
+
+/** Writer schema + the one extra field a refine returns. */
+function refineSchema(): string {
+  return JSON.stringify({
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      headline: { type: 'string' },
+      bullets: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS },
+      iconKeywords: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS + 1 },
+      shape: { type: 'string', enum: [...SLIDE_SHAPES] },
+      narration: { type: 'string' },
+    },
+    required: ['title', 'headline', 'bullets', 'iconKeywords', 'shape', 'narration'],
+    additionalProperties: false,
+  });
+}
+
+function refineUserPrompt(slide: Slide, instruction: string): string {
+  const current = [
+    `Title: ${slide.title}`,
+    `Headline: ${slide.headline}`,
+    `Bullets:\n${slide.bullets.map((b) => `- ${b}`).join('\n')}`,
+    `Narration: ${truncateToTokens(slide.sourceText, GROUND_TOKENS)}`,
+  ].join('\n');
+  return `Current slide:\n"""\n${current}\n"""\n\nInstruction: ${instruction.trim()}\n\nReturn the rewritten slide JSON.`;
+}
+
+/**
+ * Rewrite one slide's content AND narration per a natural-language instruction.
+ *
+ * NEVER THROWS: like the slide writer, a garbled or unparseable reply — or a lost
+ * model, or a cancel — degrades to the slide as it stands (content unchanged,
+ * narration = the current `sourceText`), so the caller can apply the result
+ * unconditionally and a failed refine is simply a no-op rather than a broken
+ * deck. Temperature is > 0 because a rewrite wants some room to rephrase; the
+ * grounding rule in the prompt is what keeps that from becoming invention.
+ */
+export async function refineSlide(
+  slide: Slide,
+  instruction: string,
+  brain: BrainRuntime,
+  opts: { signal?: AbortSignal; temperature?: number } = {},
+): Promise<RefineResult> {
+  const fallback: RefineResult = {
+    content: {
+      title: slide.title,
+      headline: slide.headline,
+      bullets: slide.bullets,
+      iconKeywords: slide.iconKeywords,
+      layout: slide.layout,
+    },
+    narration: slide.sourceText,
+  };
+  if (!instruction.trim()) return fallback;
+
+  const messages: ChatTurn[] = [
+    { role: 'system', content: REFINE_SYSTEM },
+    { role: 'user', content: refineUserPrompt(slide, instruction) },
+  ];
+  try {
+    const reply = await brain.complete(messages, {
+      signal: opts.signal,
+      // The writer's budget plus headroom for the narration prose, which is
+      // longer than any single slide field.
+      maxTokens: OUT_TOKENS + 240,
+      temperature: opts.temperature ?? 0.4,
+      responseFormat: { type: 'json_object', schema: refineSchema() },
+    });
+    const raw = salvageJson(reply);
+    const content = coerceSlideContent(raw, slide);
+    if (!content) return fallback;
+    const narration = asString((raw as Record<string, unknown> | null)?.narration);
+    return { content, narration: narration || slide.sourceText };
+  } catch {
+    // Abort included: a cancelled refine is a no-op, not an error to surface.
+    return fallback;
+  }
 }

@@ -12,9 +12,44 @@ import { useEffect, useRef } from 'react';
 import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide, type RenderAssets } from '../../core/slideRender';
 import type { DeckTheme } from '../../core/slideTheme';
 
-/** Seconds past a slide's start to sample. Comfortably beyond the spring and
- *  the staggered elements, so the thumbnail is the settled frame. */
+/** Settle margin, in seconds, added AFTER the last element cue before sampling —
+ *  comfortably beyond the spring and the staggered elements, so the thumbnail is
+ *  the settled frame. For a cue-less slide this is the whole offset from t=0. */
 const SETTLED_OFFSET = 6;
+
+/**
+ * Build the isolated, fully-settled frame to sample for a thumbnail of `slide`.
+ *
+ * A thumbnail renders the slide in ISOLATION — rebased to `start: 0` so the
+ * sampled time lands inside it wherever the slide actually sits in the deck. The
+ * catch is choreography: {@link SlideCues.at} holds ABSOLUTE deck seconds, and
+ * the default reveal mode is `'narration'`, which keeps each element hidden until
+ * its cue is reached. Rebasing `start` without ALSO rebasing the cues left every
+ * element cued far in the future of the sampled frame, so any slide that began
+ * past ~{@link SETTLED_OFFSET} into the deck painted all of its text at alpha 0 —
+ * a blank thumbnail for every slide but the first.
+ *
+ * So: rebase the cues onto the same t=0 clock, and sample PAST the last of them
+ * (plus the settle margin) rather than at a fixed offset — which also means a
+ * slide whose content is cued late now shows fully, instead of mid-entrance.
+ */
+export function settledThumbFrame(slide: TimedSlide): { solo: TimedSlide; sampleAt: number } {
+  const at: Record<string, number> = {};
+  if (slide.cues) {
+    for (const [key, sec] of Object.entries(slide.cues.at)) at[key] = Math.max(0, sec - slide.start);
+  }
+  const cues = slide.cues ? { ...slide.cues, at } : undefined;
+  const sampleAt = Math.max(0, ...Object.values(at)) + SETTLED_OFFSET;
+  const solo: TimedSlide = {
+    ...slide,
+    start: 0,
+    // Long enough to hold the sample time even when the last cue lands near the
+    // slide's real end — the thumbnail's clock is synthetic, not the deck's.
+    end: Math.max(1, slide.duration || 10, sampleAt + 1),
+    cues,
+  };
+  return { solo, sampleAt };
+}
 
 export interface SlideThumbProps {
   slide: TimedSlide;
@@ -48,10 +83,10 @@ export function SlideThumb({
     const ctx = ref.current?.getContext('2d', { alpha: false });
     if (!ctx) return;
     const assets: RenderAssets = { theme, icons, logo };
-    // Render the slide in isolation, based at t=0, so the sampled time is
-    // always inside it regardless of where it sits in the real timeline.
-    const solo: TimedSlide = { ...slide, start: 0, end: Math.max(1, slide.duration || 10) };
-    renderFrame(ctx, [solo], Math.min(SETTLED_OFFSET, solo.end - 0.01), assets);
+    // Isolated, fully-revealed frame — see settledThumbFrame for why the cues
+    // have to be rebased alongside `start`, not just the timeline.
+    const { solo, sampleAt } = settledThumbFrame(slide);
+    renderFrame(ctx, [solo], sampleAt, assets);
   }, [slide, theme, icons, logo]);
 
   const height = Math.round((width * STAGE_HEIGHT) / STAGE_WIDTH);

@@ -111,6 +111,24 @@ describe('Tabs — a real tablist', () => {
     fireEvent.keyDown(screen.getByRole('tablist'), { key: 'End' });
     expect(onChange).toHaveBeenLastCalledWith('slide');
   });
+
+  it('renders scroll-button chrome only when scrollable, outside the tab order', () => {
+    const { container, rerender } = render(
+      <Tabs idPrefix="t" options={PANELS} value="export" onChange={() => {}} />,
+    );
+    // Default: no wrapper, no arrows.
+    expect(container.querySelector('.pg-tabs-scroll')).toBeNull();
+    expect(container.querySelectorAll('.pg-tabs-arrow').length).toBe(0);
+
+    rerender(<Tabs idPrefix="t" options={PANELS} value="export" onChange={() => {}} scrollable />);
+    const arrows = container.querySelectorAll<HTMLButtonElement>('.pg-tabs-arrow');
+    expect(container.querySelector('.pg-tabs-scroll')).toBeTruthy();
+    expect(arrows.length).toBe(2);
+    // Not focusable by Tab — they scroll, they don't select (arrow keys do that).
+    arrows.forEach((a) => expect(a.tabIndex).toBe(-1));
+    // Nothing to scroll in jsdom (zero-width), so both start hidden.
+    arrows.forEach((a) => expect(a.hidden).toBe(true));
+  });
 });
 
 describe('ProgressBar', () => {

@@ -137,6 +137,22 @@ test('sanitize: apostrophes are preserved (contractions stay one token)', () => 
   assert.match(r.sanitized, /action's/);
 });
 
+test('sanitize: typographic apostrophes are folded to ASCII (contractions survive)', () => {
+  // U+2019 RIGHT SINGLE QUOTATION MARK — what an LLM briefing emits in
+  // contractions. Without the pre-fold it decomposes byte-wise to spaces and
+  // splits "don't" → "don t" (eSpeak then says "don" "t").
+  const r = runHarness('don’t worry, you’re fine. we’ll wait.');
+  assert.match(r.sanitized, /don't/);
+  assert.match(r.sanitized, /you're/);
+  assert.match(r.sanitized, /we'll/);
+  assert.doesNotMatch(r.sanitized, /don t|you re|we ll/);
+  // The rest of the apostrophe family folds the same way.
+  const r2 = runHarness('isn‘t canʼt won＇t');
+  assert.match(r2.sanitized, /isn't/);
+  assert.match(r2.sanitized, /can't/);
+  assert.match(r2.sanitized, /won't/);
+});
+
 test('sanitize: log-injection patterns are neutralized (`::` collapses to `.`)', () => {
   const r = runHarness('::error::malicious payload::add-mask::secret value::set-output::foo=bar');
   // No `::` may survive — that's what makes GitHub Actions runner treat

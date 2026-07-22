@@ -19,6 +19,58 @@
   --drift-radius: 10px;
   --drift-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial,
     sans-serif;
+  --drift-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono',
+    monospace;
+
+  /* ── Foundation scales (Tier 1) ──────────────────────────────────────────
+     A design-system layer added for the premium studio work, but deliberately
+     generic and additive: these tokens are consumed only where a component
+     opts in, so introducing them changes nothing until it is used. One rhythm
+     (4px base), one radius family, one elevation ramp, one motion vocabulary —
+     the difference between "a value per property" and a system. */
+
+  /* Spacing — a 4px baseline grid. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-8: 48px;
+
+  /* Radius — one family; --drift-radius stays as the legacy alias (== --r-3). */
+  --r-1: 6px;
+  --r-2: 8px;
+  --r-3: 10px;
+  --r-4: 14px;
+  --r-full: 999px;
+
+  /* Elevation — soft, layered, two-shadow lifts. Dark theme restates these
+     with heavier alpha + an inset top highlight (see app.css). */
+  --elev-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.05);
+  --elev-2: 0 2px 8px -2px rgba(16, 24, 40, 0.1), 0 6px 16px -6px rgba(16, 24, 40, 0.08);
+  --elev-3: 0 10px 24px -8px rgba(16, 24, 40, 0.14), 0 20px 48px -16px rgba(16, 24, 40, 0.12);
+  --elev-modal: 0 24px 60px -12px rgba(16, 24, 40, 0.28);
+
+  /* Type scale — a real hierarchy, from a hero display size down to captions. */
+  --fs-display: 22px;
+  --fs-title: 15px;
+  --fs-body: 13px;
+  --fs-caption: 11.5px;
+  --fs-label: 11px;
+
+  /* Motion — named durations + shared easings. --spring overshoots slightly for
+     press/pop feedback; it is a `linear()` curve so it costs no JS. */
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+  --dur-3: 320ms;
+  --dur-4: 480ms;
+  --ease-out: cubic-bezier(0.22, 0.8, 0.28, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --spring: linear(
+    0, 0.006, 0.025 2.8%, 0.101 6.1%, 0.539 18.9%, 0.721 25.3%, 0.849, 0.937 34.6%, 0.968, 0.991,
+    1.006, 1.014 46.9%, 1.017 51.7%, 1.017 56.2%, 1.011 65.5%, 1.002 77.3%, 0.999 85.7%, 1
+  );
 
   font-family: var(--drift-font);
   color: var(--drift-fg);

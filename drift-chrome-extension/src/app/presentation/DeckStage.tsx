@@ -8,9 +8,10 @@
 // paused (or scrubbing, or when the user edits a slide) we render the current
 // timestamp once. Both paths call the same function with a number of seconds.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, activeSlideAt, type TimedSlide, type RenderAssets } from '../../core/slideRender';
 import { formatTimecode } from '../../core/slideTiming';
+import { PlayIcon, PauseIcon, SkipBackIcon, SkipForwardIcon } from '../../ui/icons';
 
 export interface DeckStageProps {
   slides: TimedSlide[];
@@ -20,9 +21,17 @@ export interface DeckStageProps {
   /** Slide the editor has selected; seeking follows it. */
   activeIndex: number;
   onActiveIndexChange: (index: number) => void;
+  /** Report the playhead (seconds) on EVERY change — play tick, seek, scrub — so a
+   *  sibling panel (the narration editor's karaoke rows) can highlight the line
+   *  currently being spoken. Optional: the tool works without a listener. */
+  onTimeChange?: (seconds: number) => void;
+  /** A request to seek to an EXACT time, finer than a slide boundary (a karaoke
+   *  sentence, an outline entry). The `nonce` is what makes a repeat seek to the
+   *  same second fire again — clicking the same row twice must re-seek. */
+  seekRequest?: { seconds: number; nonce: number } | null;
 }
 
-export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndexChange }: DeckStageProps) {
+export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndexChange, onTimeChange, seekRequest }: DeckStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const rafRef = useRef(0);
@@ -93,6 +102,27 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
     if (slide) seekTo(slide.start);
   }, [activeIndex, playing, slides, seekTo]);
 
+  // Report the playhead outward so a sibling can karaoke-follow. Fired from an
+  // effect (not inside the RAF tick) so it stays a pure consequence of `time`,
+  // whether that changed from playback, a scrub, or a seek.
+  useEffect(() => {
+    onTimeChange?.(time);
+  }, [time, onTimeChange]);
+
+  // Honour an external fine-seek (a karaoke sentence / outline click), even mid-
+  // playback. Keyed on the nonce so seeking to the same second twice still fires.
+  const lastSeekNonce = useRef(seekRequest?.nonce ?? -1);
+  useEffect(() => {
+    if (!seekRequest || seekRequest.nonce === lastSeekNonce.current) return;
+    lastSeekNonce.current = seekRequest.nonce;
+    seekTo(seekRequest.seconds);
+    const idx = activeSlideAt(slides, seekRequest.seconds);
+    if (idx >= 0) {
+      lastRequested.current = idx;
+      onActiveIndexChange(idx);
+    }
+  }, [seekRequest, seekTo, slides, onActiveIndexChange]);
+
   const toggle = () => {
     const el = audioRef.current;
     if (!el) return;
@@ -102,7 +132,14 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
     } else {
       // Restart from the top once the deck has run out.
       if (el.currentTime >= total - 0.05) seekTo(0);
-      void el.play().then(() => setPlaying(true));
+      // A re-render mid-request — e.g. right after splitting/editing the deck,
+      // which swaps the slides array — can reject play() with an interrupt. With
+      // no catch the promise rejects unhandled and the button silently sticks on
+      // "Play". Reset the state so the next click retries instead of doing nothing.
+      void el
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
     }
   };
 
@@ -136,19 +173,28 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
       />
 
       <div className="pv-transport">
-        <button className="iconbtn" onClick={() => step(-1)} disabled={activeIndex <= 0} title="Previous slide">
-          ⏮
+        <button className="iconbtn" onClick={() => step(-1)} disabled={activeIndex <= 0} title="Previous slide" aria-label="Previous slide">
+          <SkipBackIcon size={16} />
         </button>
         <button className="btn pv-play" onClick={toggle} title={playing ? 'Pause' : 'Play with narration'}>
-          {playing ? '❚❚ Pause' : '▶ Play'}
+          {playing ? (
+            <>
+              <PauseIcon size={16} /> Pause
+            </>
+          ) : (
+            <>
+              <PlayIcon size={16} /> Play
+            </>
+          )}
         </button>
         <button
           className="iconbtn"
           onClick={() => step(1)}
           disabled={activeIndex >= slides.length - 1}
           title="Next slide"
+          aria-label="Next slide"
         >
-          ⏭
+          <SkipForwardIcon size={16} />
         </button>
 
         <input
@@ -158,6 +204,9 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
           max={Math.max(0.01, total)}
           step={0.05}
           value={Math.min(time, total)}
+          // Drives the filled portion of the track (CSS reads --pv-fill), so the
+          // scrubber shows elapsed vs remaining without a second element.
+          style={{ '--pv-fill': `${total > 0 ? (Math.min(time, total) / total) * 100 : 0}%` } as CSSProperties}
           onChange={(e) => {
             const t = Number(e.target.value);
             seekTo(t);
@@ -175,26 +224,32 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
         </span>
       </div>
 
-      {/* Slide strip — click to jump. Width tracks each slide's real duration, so
-          the strip doubles as a timeline of how long each slide is on screen. */}
-      <div className="pv-strip" role="tablist" aria-label="Slides">
-        {slides.map((s, i) => (
-          <button
-            key={i}
-            role="tab"
-            aria-selected={i === activeIndex}
-            className={`pv-chip ${i === activeIndex ? 'active' : ''} ${s.narrated ? '' : 'silent'}`}
-            style={{ flexGrow: Math.max(0.35, s.duration) }}
-            title={`${s.title} · ${formatTimecode(s.start)} → ${formatTimecode(s.end)}${s.narrated ? '' : ' · no narration'}`}
-            onClick={() => {
-              lastRequested.current = i;
-              onActiveIndexChange(i);
-              seekTo(s.start);
-            }}
-          >
-            <span className="pv-chip-n">{i + 1}</span>
-          </button>
-        ))}
+      {/* Slide dots — a compact, centred page indicator (a "pager pod") that hugs
+          its pips rather than stretching a full-width rail; click to jump. The
+          active slide's pip grows into a pill showing its number. Duration lives
+          in the scrubber above, so this stays a clean wayfinding control at any
+          slide count and any panel width. The outer .pv-strip is a full-width
+          centring track; the inner .pv-pager (inline-flex) is the hugging pod. */}
+      <div className="pv-strip">
+        <div className="pv-pager" role="tablist" aria-label="Slides">
+          {slides.map((s, i) => (
+            <button
+              key={i}
+              role="tab"
+              aria-selected={i === activeIndex}
+              aria-label={`Slide ${i + 1}${s.narrated ? '' : ' · no narration'}`}
+              className={`pv-chip ${i === activeIndex ? 'active' : ''} ${s.narrated ? '' : 'silent'}`}
+              title={`${s.title} · ${formatTimecode(s.start)} → ${formatTimecode(s.end)}${s.narrated ? '' : ' · no narration'}`}
+              onClick={() => {
+                lastRequested.current = i;
+                onActiveIndexChange(i);
+                seekTo(s.start);
+              }}
+            >
+              <span className="pv-chip-n">{i + 1}</span>
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

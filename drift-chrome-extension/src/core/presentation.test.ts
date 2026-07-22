@@ -3,6 +3,8 @@ import {
   coerceSlideContent,
   deterministicSlide,
   generateSlides,
+  isDividerSection,
+  refineSlide,
   salvageJson,
   slideSchema,
   stripMarkdown,
@@ -123,6 +125,53 @@ describe('deterministicSlide', () => {
     expect(long.startsWith(kept)).toBe(true);
     expect(long[kept.length]).toBe(' ');
   });
+
+  // A section that is ONLY a heading (a `SECTION N` banner whose content was split
+  // off into the next subsection by the token budget) is a DIVIDER: there is no
+  // body to bullet. It must render as a point-free section-break — NOT echo the
+  // title into the headline and a lone title-bullet, and NEVER carry bullets that
+  // the body did not contain. This is the deterministic half of the fabricated-
+  // bullets fix; generateSlides is the load-bearing half (below).
+  it('makes a heading-only section a point-free section-break divider', () => {
+    const divider = section({
+      title: 'SECTION 1 WELCOME TO FLAMINGO PLUS',
+      headings: ['SECTION 1 WELCOME TO FLAMINGO PLUS'],
+      headingPath: ['SECTION 1 WELCOME TO FLAMINGO PLUS'],
+      text: '**SECTION 1  WELCOME TO FLAMINGO PLUS**\n\n',
+    });
+    const s = deterministicSlide(divider, 0);
+    expect(s.layout).toBe('section-break');
+    expect(s.bullets).toEqual([]);
+    expect(s.headline).toBe('');
+    expect(s.title).toBe('SECTION 1 WELCOME TO FLAMINGO PLUS');
+    // Its one icon keyword is grounded in the title, not invented.
+    expect(s.iconKeywords.every((k) => !/\s/.test(k))).toBe(true);
+  });
+});
+
+describe('isDividerSection', () => {
+  it('is true for a heading with no body of its own', () => {
+    // `title` is the cleaned heading, exactly as the sectioner derives it.
+    expect(isDividerSection(section({ title: 'SECTION 1 WELCOME', text: '**SECTION 1  WELCOME**\n\n' }))).toBe(true);
+  });
+
+  it('is true on a REAL sectioner divider (heading split off from its body)', () => {
+    // A top-level banner whose body starts in the next subsection: the token
+    // budget splits the banner off into its own heading-only section — the exact
+    // shape that produced the fabricated bullets. Uses the real sectioner so the
+    // test tracks how titles are actually derived, not a hand-tuned fixture.
+    const [banner] = splitMarkdownSections(
+      '**SECTION 1  WELCOME**\n\n**1.1 Intro**\n\nA real sentence of body text to push past the budget.\n',
+      { maxTokens: 12, hardBreakLevel: 2 },
+    );
+    expect(banner.text.trim()).toBe('**SECTION 1  WELCOME**');
+    expect(isDividerSection(banner)).toBe(true);
+  });
+
+  it('is false when the section carries prose or list items', () => {
+    expect(isDividerSection(section())).toBe(false); // the fixture has three bullets
+    expect(isDividerSection(section({ title: 'Overview', text: '## Overview\n\nA real sentence of body.\n' }))).toBe(false);
+  });
 });
 
 describe('salvageJson', () => {
@@ -188,8 +237,9 @@ describe('coerceSlideContent', () => {
   });
 
   it('caps bullets at the maximum', () => {
+    const tooMany = Array.from({ length: MAX_BULLETS + 4 }, (_, i) => `point ${i}`);
     const c = coerceSlideContent(
-      { title: 'T', bullets: ['a', 'b', 'c', 'd', 'e', 'f'], iconKeywords: ['k'], layout: 'feature-grid' },
+      { title: 'T', bullets: tooMany, iconKeywords: ['k'], layout: 'feature-grid' },
       fb,
     );
     expect(c!.bullets.length).toBe(MAX_BULLETS);
@@ -299,6 +349,40 @@ describe('generateSlides', () => {
     const onProgress = vi.fn();
     await generateSlides(sections, { onProgress });
     expect(onProgress).toHaveBeenCalled();
+  });
+
+  // THE fabricated-bullets fix. A heading-only divider has no facts to write from,
+  // and the schema's required bullets array is grammar-enforced — so if the brain
+  // were asked it would be FORCED to invent points from a bare title (the "robust
+  // security measures" bullets seen on a title divider). The fix is to not ask:
+  // the divider keeps its deterministic point-free break, and the brain runs only
+  // for the section that actually has content.
+  it('never hands a divider to the brain (no fabricated bullets on a title slide)', async () => {
+    const divider = section({
+      index: 0,
+      title: 'SECTION 1 WELCOME',
+      headingPath: ['SECTION 1 WELCOME'],
+      text: '**SECTION 1  WELCOME**\n\n',
+    });
+    const real = section({
+      index: 1,
+      title: 'Overview',
+      headingPath: ['SECTION 1 WELCOME', 'Overview'],
+      text: '**1.1 Overview**\n\nDrift runs on device. Nothing leaves your machine.\n',
+    });
+    // This brain WOULD fabricate bullets if it were ever asked to write the divider.
+    const brain = fakeBrain([
+      JSON.stringify({ title: 'Welcome', headline: 'H', bullets: ['an invented point'], iconKeywords: ['x'], shape: 'idea' }),
+    ]);
+    const slides = await generateSlides([divider, real], { brain });
+
+    // The divider kept its deterministic, point-free section-break — untouched.
+    expect(slides[0].fromBrain).toBe(false);
+    expect(slides[0].layout).toBe('section-break');
+    expect(slides[0].bullets).toEqual([]);
+    // The brain ran EXACTLY once — for the real section, not the divider.
+    expect(brain.calls).toBe(1);
+    expect(slides[1].fromBrain).toBe(true);
   });
 });
 
@@ -699,5 +783,63 @@ describe('generateSlides — thermal governor', () => {
     ac.abort();
     const slides = await p; // must resolve, not hang
     expect(slides).toHaveLength(4); // deterministic fallbacks for the unwritten ones
+  });
+});
+
+describe('refineSlide', () => {
+  const slide = () => deterministicSlide(section(), 0);
+
+  it('returns rewritten content AND narration from a well-formed reply', async () => {
+    const reply = JSON.stringify({
+      title: 'Key Rotation',
+      headline: 'Rotate credentials on a fixed cadence.',
+      bullets: ['Rotate keys every 90 days', 'Enforce MFA for admins'],
+      iconKeywords: ['key', 'shield'],
+      shape: 'list',
+      narration: 'Rotate your keys every ninety days, and require MFA on every admin account.',
+    });
+    const out = await refineSlide(slide(), 'make it punchier', fakeBrain([reply]));
+    expect(out.content.title).toBe('Key Rotation');
+    expect(out.content.bullets.length).toBeGreaterThan(0);
+    expect(out.narration).toContain('ninety days');
+  });
+
+  it('falls back to the current slide (never throws) on garbled JSON', async () => {
+    const s = slide();
+    const out = await refineSlide(s, 'do something', fakeBrain(['not json at all']));
+    expect(out.content.title).toBe(s.title);
+    expect(out.content.bullets).toEqual(s.bullets);
+    expect(out.narration).toBe(s.sourceText); // the current spoken text
+  });
+
+  it('falls back (never throws) when the model errors', async () => {
+    const s = slide();
+    const out = await refineSlide(s, 'improve', fakeBrain([new Error('WebGPU device lost')]));
+    expect(out.content.title).toBe(s.title);
+    expect(out.narration).toBe(s.sourceText);
+  });
+
+  it('is a no-op with no model call when the instruction is empty', async () => {
+    const brain = fakeBrain(['{}']);
+    const s = slide();
+    const out = await refineSlide(s, '   ', brain);
+    expect(brain.calls).toBe(0);
+    expect(out.content.title).toBe(s.title);
+    expect(out.narration).toBe(s.sourceText);
+  });
+
+  it('keeps the current narration when the reply omits it but has content', async () => {
+    const s = slide();
+    const reply = JSON.stringify({
+      title: 'Tighter Title',
+      headline: 'Why it matters.',
+      bullets: ['One point'],
+      iconKeywords: ['lock'],
+      shape: 'list',
+      // no narration field
+    });
+    const out = await refineSlide(s, 'shorten', fakeBrain([reply]));
+    expect(out.content.title).toBe('Tighter Title');
+    expect(out.narration).toBe(s.sourceText);
   });
 });

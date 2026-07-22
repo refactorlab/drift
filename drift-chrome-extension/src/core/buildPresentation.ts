@@ -35,7 +35,7 @@
 
 import { splitMarkdownSections, DEFAULT_SECTION_TOKENS, type MarkdownSection } from './markdownSections';
 import { generateSlides, type Slide } from './presentation';
-import { synthesizeSectionsToMp3, type SplitMode, type TranscriptSegment } from './ttsBatch';
+import { synthesizeSectionsToMp3, type SplitMode, type TranscriptSegment, type SectionAudio } from './ttsBatch';
 import type { VisualStyle } from './slideStyles';
 import type { GenerationGovernor } from './generationGovernor';
 import {
@@ -82,6 +82,12 @@ export interface BuildPresentationOptions {
   voice?: string;
   speed?: number;
   ttsMode?: SplitMode;
+  /** Silence (ms) after each spoken sentence — a pacing beat between sentences.
+   *  Passed to the narration synthesiser; see ttsBatch.sentencePauseMs. When > 0
+   *  the deck synthesises one sentence per batch so the beat falls after each, so
+   *  a larger value trades build speed for pacing. Default
+   *  {@link DEFAULT_SENTENCE_PAUSE_MS}. */
+  sentencePauseMs?: number;
   minSlideSeconds?: number;
   /** Injected so tests need no network; defaults to a real IconLibrary. */
   iconLibrary?: IconLibrary;
@@ -112,6 +118,12 @@ export interface PresentationBuild {
    *  `exact: true` is the normal case; anything else means the timings drifted
    *  and the UI should say so instead of implying a sync it does not have. */
   alignment: AlignmentReport;
+  /** Per-section synthesised audio (one entry per section, order-aligned with
+   *  `sections`), RETAINED so the narration editor can re-synthesise a single
+   *  edited section and re-encode the whole deck from the rest — no re-running
+   *  TTS on the sections the user did not touch. ≈48 KB per second of narration;
+   *  the studio frees it on unmount. See narrationEdit.applyNarrationEdits. */
+  perSection: SectionAudio[];
 }
 
 // Rough share of wall-clock per stage, so the bar advances believably: the two
@@ -196,6 +208,7 @@ export async function buildPresentation(opts: BuildPresentationOptions): Promise
     voice: opts.voice,
     speed: opts.speed,
     mode: opts.ttsMode ?? 'sentence',
+    sentencePauseMs: opts.sentencePauseMs,
     signal,
     governor: opts.governor,
     onProgress: (p) => report('audio', p.fraction ?? 0, p.message),
@@ -246,6 +259,7 @@ export async function buildPresentation(opts: BuildPresentationOptions): Promise
     icons,
     speechSource,
     alignment,
+    perSection: audio.perSection,
   };
 }
 

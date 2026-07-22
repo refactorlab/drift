@@ -50,7 +50,32 @@ export const FONT_CHOICES = [
   { id: 'helvetica', name: 'Helvetica Neue', stack: '"Helvetica Neue", Helvetica, Arial, sans-serif' },
 ];
 
-export type LogoPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+/**
+ * Where the logo sits. The eight named anchors are the corners plus the edge
+ * mid-points (a 3×3 grid with the middle reserved for content). `'custom'` hands
+ * placement to {@link DeckTheme.logoCustom} — a free position the user drags on
+ * the preview. Kept as one flat union (rather than separate x/y enums) because
+ * the renderer and the picker both switch on it directly.
+ */
+export type LogoPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'center-left'
+  | 'center-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right'
+  | 'custom';
+
+/** The eight named anchors, laid out as the 3×3 picker grid reads them (row
+ *  major, `null` for the reserved centre cell). Shared by the UI so the grid and
+ *  the type never drift apart. */
+export const LOGO_ANCHOR_GRID: (Exclude<LogoPosition, 'custom'> | null)[] = [
+  'top-left', 'top-center', 'top-right',
+  'center-left', null, 'center-right',
+  'bottom-left', 'bottom-center', 'bottom-right',
+];
 
 /** Spring physics for entrance animations (Remotion-style dampening). */
 export interface SpringConfig {
@@ -117,6 +142,14 @@ export interface DeckTheme {
   /** Data URI from an upload or a clipboard paste; null when unset. */
   logoImage: string | null;
   logoPosition: LogoPosition;
+  /** Logo size as a multiple of the base (image 48px tall / text 15px). 1 = the
+   *  original size. Optional so decks saved before it existed load unchanged
+   *  (treated as 1). */
+  logoScale?: number;
+  /** Free placement (box CENTRE, normalised 0..1 of the 1280×720 stage) used
+   *  only when `logoPosition === 'custom'`. Optional for the same back-compat
+   *  reason; {@link logoBox} clamps it so the box always stays on stage. */
+  logoCustom?: { x: number; y: number };
   /** Deck-wide background IMAGE (data URI), drawn cover-fit behind every slide
    *  under a readability scrim. Null when unset — the style's backdrop shows
    *  through. Validated to the 1280×720 stage at upload (see slideBackground). */
@@ -147,6 +180,8 @@ export const DEFAULT_THEME: DeckTheme = {
   logoText: '',
   logoImage: null,
   logoPosition: 'top-right',
+  logoScale: 1,
+  logoCustom: { x: 0.5, y: 0.1 },
   backgroundImage: null,
   backgroundImageScrim: 0.55,
   colorEffectId: 'none',
@@ -246,7 +281,7 @@ export function resolveSlideStyle(slide: ResolvableSlide, theme: DeckTheme): Res
   return {
     background: o.background ?? theme.background,
     accent: o.accent ?? theme.accent,
-    foreground: theme.foreground,
+    foreground: o.foreground ?? theme.foreground,
     layout,
     transition:
       o.transition ??

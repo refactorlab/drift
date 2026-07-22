@@ -10,14 +10,48 @@ import { MAX_BULLETS } from '../../core/presentation';
 import { hasOverrides } from '../../core/slideTheme';
 import { formatTimecode } from '../../core/slideTiming';
 import type { TimedSlide } from '../../core/slideRender';
+import { CloseIcon, PlusIcon, TrashIcon } from '../../ui/icons';
+import { RawTextSplitter } from './RawTextSplitter';
+import type { HighlightSpan } from '../../core/slideSplit';
 
 export interface SlideEditorProps {
   slide: TimedSlide;
   onChange: (patch: Partial<TimedSlide>) => void;
+  /** How many slides the deck has (so the last slide hides its transition input
+   *  and Remove is disabled at one slide). */
+  slideCount: number;
+  /** Deck length in seconds — the upper bound for a transition timestamp. */
+  deckTotal: number;
+  /** Set when THIS slide hands over to the next (its transition timestamp, s). */
+  onSetEnd: (seconds: number) => void;
+  /** Insert a blank, silent slide after this one. */
+  onAddAfter: () => void;
+  /** Remove this slide. */
+  onRemove: () => void;
+  /** Restore audio-synced timing across the deck. */
+  onResetTimings?: () => void;
+  /** False once a slide has been added/removed (no 1:1 build to reset from). */
+  canResetTimings?: boolean;
+  /** Split THIS slide into itself + one child per highlighted span of its raw
+   *  source text. The audio is unchanged — children share this slide's window. */
+  onSplit: (spans: HighlightSpan[]) => void;
 }
 
-export function SlideEditor({ slide, onChange }: SlideEditorProps) {
+export function SlideEditor({
+  slide,
+  onChange,
+  slideCount,
+  deckTotal,
+  onSetEnd,
+  onAddAfter,
+  onRemove,
+  onResetTimings,
+  canResetTimings = true,
+  onSplit,
+}: SlideEditorProps) {
   const [showSource, setShowSource] = useState(false);
+  const isLast = slide.index >= slideCount - 1;
+  const clock = (sec: number) => formatTimecode(sec).slice(3, 8);
 
   const setBullet = (i: number, text: string) => {
     const bullets = [...slide.bullets];
@@ -70,18 +104,31 @@ export function SlideEditor({ slide, onChange }: SlideEditorProps) {
               <button
                 className="iconbtn"
                 title="Remove bullet"
+                aria-label="Remove bullet"
                 disabled={slide.bullets.length <= 1}
                 onClick={() => onChange({ bullets: slide.bullets.filter((_, k) => k !== i) })}
               >
-                ✕
+                <CloseIcon size={14} />
               </button>
             </div>
           ))}
-          {slide.bullets.length < MAX_BULLETS && (
-            <button className="btn ghost pv-reset" onClick={() => onChange({ bullets: [...slide.bullets, 'New point'] })}>
-              + Add bullet
+          <div className="pv-bullet-add">
+            <button
+              className="btn ghost pv-reset"
+              disabled={slide.bullets.length >= MAX_BULLETS}
+              title={slide.bullets.length >= MAX_BULLETS ? `A slide holds at most ${MAX_BULLETS} points` : 'Add a point'}
+              onClick={() => onChange({ bullets: [...slide.bullets, 'New point'] })}
+            >
+              <PlusIcon size={14} /> Add bullet
             </button>
-          )}
+            <span className="pv-bullet-count">
+              {slide.bullets.length} of {MAX_BULLETS} bullets
+            </span>
+          </div>
+          <p className="pv-note">
+            Every layout fits all your points on the slide, shrinking the type and growing its grid as you add
+            more — up to {MAX_BULLETS}.
+          </p>
         </div>
 
         <label className="pv-field wide">
@@ -99,16 +146,93 @@ export function SlideEditor({ slide, onChange }: SlideEditorProps) {
         </p>
       </section>
 
+      {/* ── Timing & slides ──────────────────────────────────────────────
+          WHEN this slide hands over to the next, and manual add/remove. The
+          audio is never touched here: moving the boundary only changes when the
+          SLIDE switches, so the deck stays a gapless partition of the narration
+          (see core/slideTimeline). */}
+      <section className="pv-group">
+        <h4 className="pv-group-title">Timing &amp; slides</h4>
+
+        {isLast ? (
+          <p className="pv-note">
+            Last slide — it stays on screen until the narration ends ({clock(slide.end)}).
+          </p>
+        ) : (
+          <div className="pv-field wide">
+            <span>Transition to next slide · {clock(slide.end)}</span>
+            <div className="pv-timing-row">
+              <input
+                type="range"
+                min={0}
+                max={deckTotal}
+                step={0.05}
+                value={Math.min(slide.end, deckTotal)}
+                onChange={(e) => onSetEnd(Number(e.target.value))}
+                aria-label="Transition timestamp (drag)"
+              />
+              <input
+                className="pv-input pv-timing-num"
+                type="number"
+                min={0}
+                max={deckTotal}
+                step={0.1}
+                value={Number(slide.end.toFixed(2))}
+                aria-label="Transition timestamp in seconds"
+                onChange={(e) => {
+                  const v = e.target.valueAsNumber;
+                  if (Number.isFinite(v)) onSetEnd(v);
+                }}
+              />
+              <span className="pv-timing-unit">s</span>
+            </div>
+            <p className="pv-note">The voice keeps playing — this sets only when the slide changes.</p>
+          </div>
+        )}
+
+        <div className="pv-row">
+          <button className="btn ghost pv-reset" onClick={onAddAfter}>
+            <PlusIcon size={14} /> Add slide after
+          </button>
+          <button
+            className="btn ghost pv-reset danger"
+            onClick={onRemove}
+            disabled={slideCount <= 1}
+            title={slideCount <= 1 ? 'A deck needs at least one slide' : 'Remove this slide'}
+          >
+            <TrashIcon size={14} /> Remove slide
+          </button>
+          {onResetTimings && (
+            <button
+              className="btn ghost pv-reset"
+              onClick={onResetTimings}
+              disabled={!canResetTimings}
+              title={canResetTimings ? 'Restore audio-synced timing' : 'Unavailable after adding or removing a slide'}
+            >
+              Reset timings
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* Styling deliberately absent — it lives in the Design modal, which can
           target this slide or the whole deck. A "customised" badge above tells
           the user this slide is pinned; the modal is where they change it. */}
 
-      {/* ── Provenance ───────────────────────────────────────────────── */}
+      {/* ── Raw text & split into slides ─────────────────────────────────
+          The verbatim source this slide came from, plus the tool to carve it
+          into more slides by highlighting spans (RawTextSplitter → slideSplit).
+          The audio never changes — new slides subdivide this one's window. */}
       <section className="pv-group">
         <button className="btn ghost pv-reset" onClick={() => setShowSource((v) => !v)}>
-          {showSource ? 'Hide' : 'Show'} the source this slide came from
+          {showSource ? 'Hide' : 'Show'} raw text &amp; split into slides
         </button>
-        {showSource && <pre className="pv-source">{slide.sourceText}</pre>}
+        {showSource &&
+          (slide.sourceText?.trim() ? (
+            <RawTextSplitter sourceText={slide.sourceText} onSplit={onSplit} />
+          ) : (
+            <p className="pv-note">This slide has no source text to split (it was added, or has no narration).</p>
+          ))}
       </section>
     </div>
   );
