@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, activeSlideAt, type TimedSlide, type RenderAssets } from '../../core/slideRender';
 import { formatTimecode } from '../../core/slideTiming';
+import { SlideGifOverlay } from './SlideGifOverlay';
 import { PlayIcon, PauseIcon, SkipBackIcon, SkipForwardIcon } from '../../ui/icons';
 
 export interface DeckStageProps {
@@ -29,9 +30,13 @@ export interface DeckStageProps {
    *  sentence, an outline entry). The `nonce` is what makes a repeat seek to the
    *  same second fire again — clicking the same row twice must re-seek. */
   seekRequest?: { seconds: number; nonce: number } | null;
+  /** Bump this to start playback from the top — the library's "Play a saved
+   *  deck" action. A nonce (not a boolean) so re-playing the same deck fires
+   *  again, and so a restore that reuses this instance still triggers. */
+  autoplayNonce?: number;
 }
 
-export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndexChange, onTimeChange, seekRequest }: DeckStageProps) {
+export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndexChange, onTimeChange, seekRequest, autoplayNonce }: DeckStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const rafRef = useRef(0);
@@ -40,11 +45,24 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
 
   const total = slides.length ? slides[slides.length - 1].end : 0;
 
-  /** Draw one frame at `t`. The single entry point — every path goes through it. */
+  /** Draw one frame at `t`. The single entry point — every path goes through it.
+   *  `performance.now()` is handed in as the GIF loop clock, so any animated
+   *  image advances on the wall clock (it keeps looping even while paused) rather
+   *  than freezing on the deck's own, possibly-stopped, timeline. */
   const draw = useCallback(
     (t: number) => {
       const ctx = canvasRef.current?.getContext('2d', { alpha: false });
-      if (ctx) renderFrame(ctx, slides, t, assets);
+      if (ctx) renderFrame(ctx, slides, t, assets, performance.now());
+    },
+    [slides, assets],
+  );
+
+  /** Does the slide under the playhead hold an animated (GIF) image? Drives the
+   *  keep-looping-while-paused rAF below — a still slide never needs it. */
+  const activeHasAnimatedImage = useCallback(
+    (t: number) => {
+      const s = slides[activeSlideAt(slides, t)];
+      return !!s?.images?.some((im) => assets.slideImages?.get(im.id)?.animated);
     },
     [slides, assets],
   );
@@ -52,9 +70,24 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
   // Repaint whenever anything visual changes while paused — theme edits, slide
   // text edits, a newly rasterised icon. Without this the preview would only
   // update during playback.
+  //
+  // If the paused slide holds a GIF, keep a rAF running so it LOOPS in place: the
+  // wall clock draw() passes advances the GIF frame while the deck time (and so
+  // the layout, text, playhead) stays put. A still slide draws once and stops.
   useEffect(() => {
-    if (!playing) draw(time);
-  }, [draw, time, playing]);
+    if (playing) return;
+    if (!activeHasAnimatedImage(time)) {
+      draw(time);
+      return;
+    }
+    let raf = 0;
+    const tick = () => {
+      draw(time);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [draw, time, playing, activeHasAnimatedImage]);
 
   // Follow the audio clock while playing.
   useEffect(() => {
@@ -123,6 +156,27 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
     }
   }, [seekRequest, seekTo, slides, onActiveIndexChange]);
 
+  // Play-from-the-top on request (a "Play" click in the library). The audio src
+  // may still be loading right after a deck opens, so start on `loadedmetadata`
+  // if the element isn't ready yet. A rejected play() (autoplay policy) just
+  // leaves the deck paused rather than throwing.
+  const lastAutoplay = useRef(autoplayNonce ?? -1);
+  useEffect(() => {
+    if (autoplayNonce == null || autoplayNonce === lastAutoplay.current) return;
+    lastAutoplay.current = autoplayNonce;
+    const el = audioRef.current;
+    if (!el) return;
+    const start = () => {
+      seekTo(0);
+      void el
+        .play()
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
+    };
+    if (el.readyState >= 1) start();
+    else el.addEventListener('loadedmetadata', start, { once: true });
+  }, [autoplayNonce, seekTo]);
+
   const toggle = () => {
     const el = audioRef.current;
     if (!el) return;
@@ -161,6 +215,9 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
           height={STAGE_HEIGHT}
           aria-label={`Slide ${(current?.index ?? 0) + 1}: ${current?.title ?? ''}`}
         />
+        {/* GIFs on the current slide loop natively as DOM <img> over the canvas
+            (canvas2d can't loop one); positioned on the same normalised boxes. */}
+        <SlideGifOverlay images={current?.images} className="pv-gif-fill" />
       </div>
 
       <audio

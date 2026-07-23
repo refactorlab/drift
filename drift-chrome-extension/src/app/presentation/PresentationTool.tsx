@@ -82,6 +82,8 @@ import {
   WarningIcon,
   VolumeIcon,
   SparkleIcon,
+  CheckIcon,
+  PresentationIcon,
 } from '../../ui/icons';
 import { GenerationGovernor, type GovernorSnapshot } from '../../core/generationGovernor';
 import { StylePicker } from './StylePicker';
@@ -93,6 +95,25 @@ import {
   chooseDesignWithBrain,
   getVisualStyle,
 } from '../../core/slideStyles';
+import { PresentationLibrary } from './PresentationLibrary';
+import { renderDeckThumbnail } from './deckThumbnail';
+import {
+  getIndex,
+  getCurrentDeckId,
+  setCurrentDeckId,
+  createDeck,
+  saveDeckMeta,
+  saveDeckAudio,
+  renameDeck,
+  deleteDeck,
+  duplicateDeck,
+  openDeck,
+  onIndexChange,
+  newDeckId,
+  defaultDeckTitle,
+  type DeckIndexEntry,
+} from '../../state/presentationStore';
+import { buildToPayload, hydrateDeck } from '../../state/presentationSerialize';
 
 type Status = 'idle' | 'model' | 'building' | 'ready' | 'error';
 
@@ -296,7 +317,45 @@ export function PresentationTool() {
   const audioUrlRef = useRef<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string>('');
 
-  const assets = useRenderAssets(build?.icons ?? NO_ICONS, theme);
+  // ── Library / persistence ──────────────────────────────────────────────────
+  // The whole point of this feature: a built deck is saved to a library the
+  // moment it exists and on every edit, so switching the inner tab (which
+  // UNMOUNTS this panel) or closing the side panel never loses it — and any past
+  // deck can be reopened, replayed and re-edited. See state/presentationStore.
+  const [savedDecks, setSavedDecks] = useState<DeckIndexEntry[]>([]);
+  /** The library entry this studio is currently editing (null = unsaved/fresh). */
+  const [deckId, setDeckId] = useState<string | null>(null);
+  const [deckTitle, setDeckTitle] = useState<string>('');
+  /** When true, the gallery owns the panel instead of the builder/studio. */
+  const [showLibrary, setShowLibrary] = useState(false);
+  /** Guards actions while an open/restore is mid-flight. */
+  const [libraryBusy, setLibraryBusy] = useState(false);
+  /** Blocks the first paint until the mount-time restore has resolved, so a
+   *  returning user lands straight on their deck rather than flashing the hero. */
+  const [restoring, setRestoring] = useState(true);
+  /** Bumped to start playback from the top (a "Play" click in the library). */
+  const [autoplayNonce, setAutoplayNonce] = useState(0);
+  /** Signature of what auto-save-meta last persisted (title+slides+theme), so an
+   *  idle re-render or the restore itself never triggers a redundant write. */
+  const savedSigRef = useRef<string>('');
+  /** The deck id a non-null thumbnail was last captured for — lets the first
+   *  post-build save fill the thumbnail in once the icons have rasterised. */
+  const thumbDeckRef = useRef<string | null>(null);
+  /** Always points at the latest `persistDeckMeta` closure, so the unmount
+   *  handler (whose effect has `[]` deps and would otherwise capture stale state)
+   *  can flush the final edit. This is what makes "edit, then switch tab within
+   *  the debounce window" not lose the last change. */
+  const persistRef = useRef<() => Promise<void>>(async () => {});
+
+  // Every placed image across the deck, flattened to just (id, src) so decoding
+  // is keyed on the picture — not on the position/size a drag rewrites each
+  // frame. Memoised on `slides` so a slide edit refreshes it but an idle render
+  // doesn't hand useRenderAssets a new array identity every pass.
+  const slideImageRefs = useMemo(
+    () => slides.flatMap((s) => (s.images ?? []).map((im) => ({ id: im.id, src: im.src }))),
+    [slides],
+  );
+  const assets = useRenderAssets(build?.icons ?? NO_ICONS, theme, slideImageRefs);
   const busy = status === 'building' || status === 'model';
   const exporting = videoProg !== null;
 
@@ -327,6 +386,205 @@ export function PresentationTool() {
     },
     [],
   );
+
+  // ── Library / persistence helpers ──────────────────────────────────────────
+
+  /** Structural signature of what auto-save-meta persists. Computed only inside
+   *  the debounce (never per render), so stringifying the whole deck is fine. */
+  function deckSignature(s: TimedSlide[], th: DeckTheme, title: string): string {
+    return JSON.stringify({ title, th, s });
+  }
+
+  /** Reset the studio to an empty builder, releasing the current audio URL. The
+   *  previously-open deck stays saved in the library — this only clears the view. */
+  function clearStudio() {
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    setAudioUrl('');
+    setBuild(null);
+    setSlides([]);
+    setText('');
+    setFileName(null);
+    setTheme({ ...DEFAULT_THEME, styleId: AUTO_STYLE_ID });
+    setActiveIndex(0);
+    setStatus('idle');
+    setError(null);
+    setDeckId(null);
+    setDeckTitle('');
+    setSetupOpen(true);
+    savedSigRef.current = '';
+    thumbDeckRef.current = null;
+  }
+
+  /** "New presentation": save any pending edit to the current deck, then clear
+   *  the studio and drop into the builder. The old deck stays in the library. */
+  function startNew() {
+    void persistDeckMeta().finally(() => {
+      clearStudio();
+      void setCurrentDeckId(null);
+      setShowLibrary(false);
+    });
+  }
+
+  /** Load a saved deck into the studio: reconstruct the build, hydrate every bit
+   *  of state, swap the audio URL, mark it current. `play` starts it from the top.
+   *  A stale/corrupt entry is dropped rather than left dangling in the gallery. */
+  async function restoreDeck(
+    id: string,
+    opts?: { play?: boolean; silent?: boolean },
+    knownEntries?: DeckIndexEntry[],
+  ) {
+    setLibraryBusy(true);
+    try {
+      // Flush any un-debounced edit to the CURRENTLY-open deck before we swap it
+      // out — persistDeckMeta reads the still-current closure state. No-op at
+      // mount (no deck open yet) and when nothing changed.
+      await persistDeckMeta();
+      const opened = await openDeck(id);
+      if (!opened) {
+        setSavedDecks(await deleteDeck(id));
+        if (!opts?.silent) setError('That presentation could not be loaded — it may have been cleared.');
+        setShowLibrary(true);
+        return;
+      }
+      const h = hydrateDeck(opened);
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      const url = URL.createObjectURL(h.build.audio);
+      audioUrlRef.current = url;
+      setAudioUrl(url);
+
+      setBuild(h.build);
+      setSlides(h.slides);
+      setTheme(h.theme);
+      setText(h.source.text);
+      setFileName(h.source.fileName);
+      setVoice(h.settings.voice);
+      setSpeed(h.settings.speed);
+      setSplitMode(h.settings.splitMode);
+      setSentencePauseMs(clampSentencePauseMs(h.settings.sentencePauseMs));
+      setGranularity(GRANULARITY.find((g) => g.id === h.settings.granularity)?.id ?? 'balanced');
+      // The brain-availability effect corrects this to false if no brain is installed.
+      setUseBrain(h.settings.useBrain);
+      synthParamsRef.current = h.synthParams;
+
+      const entry = (knownEntries ?? savedDecks).find((d) => d.id === id);
+      const title = entry?.title ?? defaultDeckTitle(h.source, h.slides);
+      setDeckId(id);
+      setDeckTitle(title);
+      setActiveIndex(0);
+      setStatus('ready');
+      setSetupOpen(false);
+      setStudioTab('export');
+      setDesignOpen(false);
+      setShowLibrary(false);
+      setError(null);
+      await setCurrentDeckId(id);
+
+      // Prime the guards so the restore itself doesn't re-save; a record with no
+      // stored thumbnail (older deck) still regenerates one on the next tick.
+      savedSigRef.current = deckSignature(h.slides, h.theme, title);
+      thumbDeckRef.current = entry?.thumbnail ? id : null;
+
+      if (opts?.play) setAutoplayNonce((n) => n + 1);
+    } catch (e) {
+      if (!opts?.silent) setError(`Couldn't load that presentation: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLibraryBusy(false);
+    }
+  }
+
+  /** Persist a content/design/timing edit (never the audio). Debounced by the
+   *  effect below; a no-op when nothing meaningful changed and a thumbnail exists. */
+  async function persistDeckMeta() {
+    const id = deckId;
+    if (!id) return;
+    const sig = deckSignature(slides, theme, deckTitle);
+    const needThumb = thumbDeckRef.current !== id;
+    if (sig === savedSigRef.current && !needThumb) return;
+    const thumb = slides[0] ? renderDeckThumbnail(slides[0], assets) ?? undefined : undefined;
+    savedSigRef.current = sig;
+    if (thumb != null) thumbDeckRef.current = id;
+    try {
+      setSavedDecks(await saveDeckMeta({ id, title: deckTitle, slides, theme, thumbnail: thumb }));
+    } catch {
+      /* a failed autosave must never interrupt the edit */
+    }
+  }
+  // Keep the flush ref pointing at the current closure every render.
+  persistRef.current = persistDeckMeta;
+
+  // ── Gallery actions ────────────────────────────────────────────────────────
+  function handleRename(id: string, title: string) {
+    if (id === deckId) setDeckTitle(title); // the open deck's autosave persists it
+    void renameDeck(id, title).then(setSavedDecks);
+  }
+  function handleDuplicate(id: string) {
+    const src = savedDecks.find((d) => d.id === id);
+    const title = `${src?.title ?? 'Presentation'} copy`.slice(0, 80);
+    setLibraryBusy(true);
+    void duplicateDeck(id, title)
+      .then(setSavedDecks)
+      .finally(() => setLibraryBusy(false));
+  }
+  function handleDelete(id: string) {
+    void deleteDeck(id).then((list) => {
+      setSavedDecks(list);
+      if (id === deckId) {
+        clearStudio();
+        void setCurrentDeckId(null);
+      }
+    });
+  }
+
+  // Restore the library index + the last-open deck on mount. This is what makes a
+  // tab switch (which unmounted us) seamless — come back and the deck is exactly
+  // where it was.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const [idx, current] = await Promise.all([getIndex(), getCurrentDeckId()]);
+        if (!active) return;
+        setSavedDecks(idx);
+        if (current && idx.some((d) => d.id === current)) {
+          await restoreDeck(current, { silent: true }, idx);
+        } else {
+          setShowLibrary(idx.length > 0);
+        }
+      } catch {
+        /* storage unavailable — fall through to a plain builder */
+      } finally {
+        if (active) setRestoring(false);
+      }
+    })();
+    const off = onIndexChange((entries) => {
+      if (active) setSavedDecks(entries);
+    });
+    return () => {
+      active = false;
+      off();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-save latest state: debounce content/design/timing edits to the open deck
+  // (meta + thumbnail). Audio-changing edits save through their own path. Runs
+  // only for a saved deck in the ready studio, never during the mount restore.
+  useEffect(() => {
+    if (!deckId || status !== 'ready' || restoring) return;
+    const handle = window.setTimeout(() => void persistDeckMeta(), 700);
+    return () => window.clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckId, status, restoring, slides, theme, deckTitle, assets]);
+
+  // Flush the pending edit on UNMOUNT — switching the inner tab or closing the
+  // side panel unmounts this panel and would otherwise cancel the debounced save,
+  // losing the last change. persistDeckMeta self-guards, so this is a no-op when
+  // nothing is pending. Best-effort on a full panel close; reliable on tab switch
+  // (the JS realm survives, so the IndexedDB write completes).
+  useEffect(() => () => void persistRef.current(), []);
 
   function loadFile(file: File) {
     if (!looksLikeText(file)) {
@@ -401,15 +659,19 @@ export function PresentationTool() {
       // The concrete style + effect are applied so the render is deterministic;
       // styleId stays AUTO so a later rebuild re-picks for changed text.
       let deckStyle = getVisualStyle(theme.styleId ?? DEFAULT_STYLE_ID);
+      // Capture the resolved theme so the SAVE below records what was actually
+      // built, not the stale pre-auto-select `theme` closure (setTheme is async).
+      let resolvedTheme: DeckTheme = theme;
       if (theme.styleId === AUTO_STYLE_ID) {
         setProg({ phase: 'sections', message: 'Choosing the design…', fraction: 0 });
         const design = await chooseDesignWithBrain(text, brain, ac.signal);
         deckStyle = design.style;
-        setTheme((t) => ({
-          ...applyVisualStyle(t, design.style),
+        resolvedTheme = {
+          ...applyVisualStyle(theme, design.style),
           colorEffectId: design.colorEffect.id,
           styleId: AUTO_STYLE_ID,
-        }));
+        };
+        setTheme(resolvedTheme);
       }
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
@@ -445,6 +707,31 @@ export function PresentationTool() {
       setSetupOpen(false); // hand the panel over to the studio
       setStudioTab('export');
       void patchSettings({ ttsVoice: voice });
+
+      // Save the finished deck to the library right away, so switching the inner
+      // tab (which unmounts this panel) can't lose it. The thumbnail fills in on
+      // the next tick once the icons rasterise — see the auto-save effect.
+      const id = newDeckId();
+      const title = defaultDeckTitle({ text, fileName }, result.slides);
+      setDeckId(id);
+      setDeckTitle(title);
+      savedSigRef.current = deckSignature(result.slides, resolvedTheme, title);
+      thumbDeckRef.current = null; // force the first autosave to capture a thumbnail
+      try {
+        const payload = buildToPayload({
+          id,
+          build: result,
+          slides: result.slides,
+          theme: resolvedTheme,
+          source: { text, fileName },
+          settings: { granularity, useBrain, voice, speed, splitMode, sentencePauseMs },
+          synthParams: synthParamsRef.current,
+        });
+        setSavedDecks(await createDeck({ payload, title, audio: result.audio, pcm: result.perSection ?? null }));
+      } catch (err) {
+        // A save failure must not sink the build — the deck still works in-memory.
+        console.warn('Could not save the presentation to the library:', err);
+      }
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
         setStatus(build ? 'ready' : 'idle');
@@ -691,6 +978,31 @@ export function PresentationTool() {
           : prev,
       );
       setSlides(result.slides);
+
+      // Persist the re-voiced deck: the MP3, PCM and audio-derived fields all
+      // changed, so this goes through the audio-save path (not the meta debounce).
+      if (deckId) {
+        const thumb = result.slides[0] ? renderDeckThumbnail(result.slides[0], assets) ?? undefined : undefined;
+        savedSigRef.current = deckSignature(result.slides, theme, deckTitle); // pre-empt a duplicate meta save
+        if (thumb != null) thumbDeckRef.current = deckId;
+        try {
+          setSavedDecks(
+            await saveDeckAudio({
+              id: deckId,
+              slides: result.slides,
+              durationSeconds: result.durationSeconds,
+              audioBytes: result.audioBytes,
+              transcript: result.transcript,
+              alignment: result.alignment ?? null,
+              audio: result.audio,
+              pcm: result.perSection ?? null,
+              thumbnail: thumb,
+            }),
+          );
+        } catch (err) {
+          console.warn('Could not save the re-voiced narration to the library:', err);
+        }
+      }
     } catch (e) {
       if (!(e instanceof DOMException && e.name === 'AbortError')) {
         setError(`Couldn't update the narration: ${e instanceof Error ? e.message : String(e)}`);
@@ -882,6 +1194,37 @@ export function PresentationTool() {
 
   return (
     <div className="pg-panel">
+      {showLibrary ? (
+        <PresentationLibrary
+          decks={savedDecks}
+          currentId={deckId}
+          busy={libraryBusy}
+          onNew={startNew}
+          onOpen={(id) => void restoreDeck(id)}
+          onPlay={(id) => void restoreDeck(id, { play: true })}
+          onRename={handleRename}
+          onDuplicate={handleDuplicate}
+          onDelete={handleDelete}
+        />
+      ) : (
+        <>
+      {/* A slim bar to reach the saved-deck gallery from anywhere in the builder
+          or studio, plus a "Saved" cue so the persistence is legible. */}
+      <div className="pv-topbar">
+        <button
+          className="pv-lib-btn"
+          onClick={() => setShowLibrary(true)}
+          title="Your saved presentations"
+        >
+          <PresentationIcon size={15} /> Library{savedDecks.length ? ` · ${savedDecks.length}` : ''}
+        </button>
+        {deckId && (
+          <span className="pv-saved-hint" title="Auto-saved to your library">
+            <CheckIcon size={13} /> Saved
+          </span>
+        )}
+      </div>
+
       {/* First-run hero — the identity moment. Retires once a deck exists so the
           studio owns the panel rather than repeating the pitch below itself. */}
       {!build && (
@@ -1290,6 +1633,23 @@ export function PresentationTool() {
             </span>
           </div>
 
+          {/* The deck's NAME — the handle it lives under in the library. Editing it
+              flows through the same auto-save as any other edit (deckTitle is a
+              dependency of the meta-save effect), so there is no explicit commit. */}
+          {deckId && (
+            <label className="pv-deck-titlebar">
+              <span className="pv-deck-titlebar-label">Name</span>
+              <input
+                className="pv-deck-title-input"
+                value={deckTitle}
+                onChange={(e) => setDeckTitle(e.target.value)}
+                placeholder="Untitled presentation"
+                aria-label="Presentation name"
+                maxLength={80}
+              />
+            </label>
+          )}
+
           {/* AI generation progress after a split-from-highlights. The slides are
               already on screen (deterministic); this shows the brain upgrading
               each one, with a Cancel that leaves the deterministic slides. */}
@@ -1318,6 +1678,7 @@ export function PresentationTool() {
             onActiveIndexChange={setActiveIndex}
             onTimeChange={setPlayheadSeconds}
             seekRequest={seekRequest}
+            autoplayNonce={autoplayNonce}
           />
 
           {/* On a wide panel the stage keeps its own column and everything that
@@ -1522,6 +1883,8 @@ export function PresentationTool() {
           )}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

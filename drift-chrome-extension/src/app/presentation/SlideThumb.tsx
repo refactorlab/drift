@@ -9,7 +9,7 @@
 // because the renderer already exists and is deterministic.
 
 import { useEffect, useRef } from 'react';
-import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide, type RenderAssets } from '../../core/slideRender';
+import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide, type RenderAssets, type DecodedSlideImage } from '../../core/slideRender';
 import type { DeckTheme } from '../../core/slideTheme';
 
 /** Settle margin, in seconds, added AFTER the last element cue before sampling —
@@ -57,6 +57,11 @@ export interface SlideThumbProps {
   /** Rasterised icons, shared with the stage so nothing is fetched twice. */
   icons: Map<string, HTMLImageElement>;
   logo?: HTMLImageElement | null;
+  /** Decoded per-slide images, keyed by SlideImage.id. Optional — a swatch that
+   *  only compares style/layout can omit it (placed images are absolutely
+   *  positioned, so they look the same in every layout anyway); the main preview
+   *  passes it so what you place shows in the thumbnail too. */
+  slideImages?: Map<string, DecodedSlideImage>;
   /** Rendered width in CSS pixels; height follows 16:9. */
   width?: number;
   /** Marks the swatch as chosen. */
@@ -71,6 +76,7 @@ export function SlideThumb({
   theme,
   icons,
   logo = null,
+  slideImages,
   width = 150,
   selected = false,
   label,
@@ -82,12 +88,28 @@ export function SlideThumb({
   useEffect(() => {
     const ctx = ref.current?.getContext('2d', { alpha: false });
     if (!ctx) return;
-    const assets: RenderAssets = { theme, icons, logo };
+    const assets: RenderAssets = { theme, icons, logo, slideImages };
     // Isolated, fully-revealed frame — see settledThumbFrame for why the cues
     // have to be rebased alongside `start`, not just the timeline.
     const { solo, sampleAt } = settledThumbFrame(slide);
-    renderFrame(ctx, [solo], sampleAt, assets);
-  }, [slide, theme, icons, logo]);
+
+    // A GIF on the slide has to LOOP even in this otherwise-static thumbnail, so
+    // when one is present we drive a rAF and pass the wall clock — the renderer
+    // then advances the GIF frame while everything else stays on its settled
+    // frame. No animated image → draw exactly once, as before.
+    const animated = !!solo.images?.some((im) => slideImages?.get(im.id)?.animated);
+    if (!animated) {
+      renderFrame(ctx, [solo], sampleAt, assets);
+      return;
+    }
+    let raf = 0;
+    const tick = () => {
+      renderFrame(ctx, [solo], sampleAt, assets, performance.now());
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [slide, theme, icons, logo, slideImages]);
 
   const height = Math.round((width * STAGE_HEIGHT) / STAGE_WIDTH);
   const body = (

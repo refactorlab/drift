@@ -24,6 +24,12 @@ Rules the build enforces (`bun run gen:changelog`):
 
 <!-- Add new releases directly below this line, newest at the top. -->
 
+## [0.1.15] - 2026-07-23
+### Save every deck you make, and drop images onto any slide
+- Presentations now auto-save to a browsable library — reopen, replay, and re-edit any past deck, even after you close the side panel or switch tabs.
+- Add images and GIFs to a slide by paste, drag-and-drop, or file browse, then move, resize, and delete them right on the preview.
+- Placed images render everywhere the slide does — live playback and the exported video.
+
 ## [0.1.14] - 2026-07-22
 ### Presentation authoring suite — reshape and re-voice any deck after you generate it
 - Edit a generated deck: document outline, manual slide splitting, and gapless slide-transition timing you control.

@@ -29,7 +29,15 @@ import {
   TRANSITION_LABELS,
   type SlideLayout,
   type SlideOverrides,
+  type SlideImage,
 } from '../../core/presentation';
+import {
+  defaultImagePlacement,
+  clampImageRect,
+  resizeFromCorner,
+  newSlideImageId,
+  MAX_SLIDE_IMAGES,
+} from '../../core/slideImages';
 import {
   FONT_CHOICES,
   THEME_PRESETS,
@@ -62,10 +70,11 @@ import {
   pickStyleForContent,
 } from '../../core/slideStyles';
 import { SlideThumb } from './SlideThumb';
+import { SlideGifOverlay } from './SlideGifOverlay';
 import { StylePicker } from './StylePicker';
 import { RawTextSplitter } from './RawTextSplitter';
 import type { HighlightSpan } from '../../core/slideSplit';
-import { useDecodedImage } from './useRenderAssets';
+import { useDecodedImage, useDecodedSlideImages } from './useRenderAssets';
 import { Tabs, useSlidingPill } from '../../ui/controls';
 import {
   SparkleIcon,
@@ -80,6 +89,9 @@ import {
   PencilIcon,
   PlusIcon,
   VolumeIcon,
+  MaximizeIcon,
+  MinimizeIcon,
+  ResetIcon,
 } from '../../ui/icons';
 import { MAX_BULLETS } from '../../core/presentation';
 
@@ -94,6 +106,12 @@ const LOGO_PREVIEW_W = 280;
 const LOGO_PREVIEW_H = Math.round((LOGO_PREVIEW_W * STAGE_HEIGHT) / STAGE_WIDTH);
 const LOGO_SCALE_MIN = 0.5;
 const LOGO_SCALE_MAX = 3;
+
+/** The enlarged preview width for arranging images — the modal is 560px wide
+ *  with 14px gutters, so 480 fills the space with room to breathe while keeping
+ *  the whole preview (and its handles) on screen. Height follows 16:9. */
+const PREVIEW_W_LARGE = 480;
+const PREVIEW_H_LARGE = Math.round((PREVIEW_W_LARGE * STAGE_HEIGHT) / STAGE_WIDTH);
 
 /** Human labels for the eight named anchors (the `null` centre cell is Custom,
  *  handled inline). */
@@ -253,9 +271,153 @@ function LogoDragOverlay({
   );
 }
 
-/** The on-screen text a Content edit can change (title/headline/bullets). Passed
- *  back through onApply so the parent patches the slide alongside the theme. */
-export type SlideContentPatch = Pick<TimedSlide, 'title' | 'headline' | 'bullets'>;
+/**
+ * Direct manipulation of the slide's placed images, layered over the same
+ * preview the logo overlay uses. Each image is a draggable box; the selected one
+ * grows a corner handle (aspect-locked resize) and a delete affordance. All the
+ * geometry is done in stage pixels through pure helpers in core/slideImages, so
+ * this component stays a thin pointer-to-data adapter — exactly the split the
+ * LogoDragOverlay above uses, and the reason preview and export never diverge.
+ *
+ * Selection lives in the parent (the Content tab needs it too, for the list and
+ * the empty-state hint), so this component only reads `selectedId` and reports
+ * gestures back through `onChange`/`onSelect`.
+ */
+function SlideImageOverlay({
+  images,
+  selectedId,
+  onSelect,
+  onChange,
+  onRemove,
+  stageW,
+  stageH,
+}: {
+  images: SlideImage[];
+  selectedId: string | null;
+  onSelect: (id: string | null) => void;
+  onChange: (images: SlideImage[]) => void;
+  onRemove: (id: string) => void;
+  /** CSS size of the drawn stage the overlay sits on — so it tracks the preview
+   *  whether it's compact (280) or expanded. Pointer maths still run through the
+   *  overlay's own bounding rect, so this only needs to size the box. */
+  stageW: number;
+  stageH: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const gesture = useRef<{ mode: 'move' | 'resize'; id: string; offX: number; offY: number } | null>(null);
+
+  const toStage = (e: { clientX: number; clientY: number }) => {
+    const rect = ref.current!.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * STAGE_WIDTH,
+      y: ((e.clientY - rect.top) / rect.height) * STAGE_HEIGHT,
+    };
+  };
+
+  const onMove = (e: ReactPointerEvent) => {
+    const g = gesture.current;
+    if (!g) return;
+    const p = toStage(e);
+    onChange(
+      images.map((im) => {
+        if (im.id !== g.id) return im;
+        if (g.mode === 'move') {
+          // offX/offY is the grab point's offset from the box's top-left, so the
+          // image doesn't jump under the cursor when the drag starts.
+          return clampImageRect({
+            ...im,
+            x: (p.x - g.offX) / STAGE_WIDTH,
+            y: (p.y - g.offY) / STAGE_HEIGHT,
+          });
+        }
+        // Resize drags the bottom-right corner; the pure helper keeps the aspect
+        // locked and the box on stage.
+        return resizeFromCorner(im, p.x, p.y);
+      }),
+    );
+  };
+
+  const end = (e: ReactPointerEvent) => {
+    gesture.current = null;
+    ref.current?.releasePointerCapture(e.pointerId);
+  };
+
+  return (
+    <div
+      ref={ref}
+      className="pv-image-overlay"
+      style={{ width: stageW, height: stageH }}
+      onPointerMove={onMove}
+      onPointerUp={end}
+      onPointerCancel={end}
+      // A pointer-down on the empty stage (not on a box) clears the selection, so
+      // the handles get out of the way when you want to just look at the slide.
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onSelect(null);
+      }}
+    >
+      {images.map((im) => {
+        const sel = im.id === selectedId;
+        return (
+          <div
+            key={im.id}
+            className={`pv-image-grab ${sel ? 'sel' : ''}`}
+            style={{
+              left: `${im.x * 100}%`,
+              top: `${im.y * 100}%`,
+              width: `${im.w * 100}%`,
+              height: `${im.h * 100}%`,
+            }}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              onSelect(im.id);
+              ref.current?.setPointerCapture(e.pointerId);
+              const p = toStage(e);
+              gesture.current = { mode: 'move', id: im.id, offX: p.x - im.x * STAGE_WIDTH, offY: p.y - im.y * STAGE_HEIGHT };
+            }}
+          >
+            {sel && (
+              <>
+                <button
+                  className="pv-image-del"
+                  aria-label="Remove image"
+                  title="Remove image"
+                  // Down, not click: the box's own pointer-down would otherwise
+                  // start a move gesture the instant you press the button.
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onRemove(im.id);
+                  }}
+                >
+                  <CloseIcon size={11} />
+                </button>
+                <span
+                  className="pv-image-handle"
+                  role="slider"
+                  aria-label="Resize image"
+                  aria-valuenow={Math.round(im.w * 100)}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    ref.current?.setPointerCapture(e.pointerId);
+                    gesture.current = { mode: 'resize', id: im.id, offX: 0, offY: 0 };
+                  }}
+                />
+              </>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The on-screen text a Content edit can change (title/headline/bullets/images).
+ *  Passed back through onApply so the parent patches the slide alongside the
+ *  theme. Images are per-slide CONTENT (like the bullets), never deck Media, so
+ *  they ride this channel rather than the theme/overrides ones. */
+export type SlideContentPatch = Pick<TimedSlide, 'title' | 'headline' | 'bullets' | 'images'>;
 
 // Content first — the words are what the slide IS; the rest is how they look.
 // After that, widest-decision-first: art direction, then arrangement, then the
@@ -327,9 +489,32 @@ export function DesignStudio({
     title: slide.title,
     headline: slide.headline,
     bullets: slide.bullets,
+    images: slide.images ?? [],
   });
+  // Decode the DRAFT images (by id) so the preview shows what's placed as it is
+  // placed — the same off-render decode the parent runs for the committed deck,
+  // scoped here to the pending edit. Fed to the main SlideThumb below.
+  const draftImages = draftContent.images ?? [];
+  const draftSlideImages = useDecodedSlideImages(draftImages);
+  // Which placed image the overlay + list have selected. Reset when the modal is
+  // pointed at a different slide, so a stale id can't select nothing.
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  useEffect(() => setSelectedImageId(null), [slide.index]);
   const logoFileRef = useRef<HTMLInputElement>(null);
   const bgFileRef = useRef<HTMLInputElement>(null);
+  const imageFileRef = useRef<HTMLInputElement>(null);
+  const previewStageRef = useRef<HTMLDivElement>(null);
+  // Highlight the panel drop zone / the preview only while a file is actually
+  // being dragged over them.
+  const [imageDragOver, setImageDragOver] = useState(false);
+  const [previewDragOver, setPreviewDragOver] = useState(false);
+  // Bigger-preview mode: a roomier canvas for arranging images by hand. Scoped to
+  // the Content tab (it's an image tool), and reset on leaving so the logo/media
+  // overlays always see the compact 280px stage they're measured against.
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const imageEditing = tab === 'content';
+  const stageW = imageEditing && previewExpanded ? PREVIEW_W_LARGE : LOGO_PREVIEW_W;
+  const stageH = imageEditing && previewExpanded ? PREVIEW_H_LARGE : LOGO_PREVIEW_H;
   const dialogRef = useRef<HTMLDivElement>(null);
   const scopeRef = useRef<HTMLDivElement>(null);
   // Slide the scope pill (Whole deck / This slide) — same treatment as every
@@ -381,6 +566,90 @@ export function DesignStudio({
     setBgVerdict(null);
     setDraftTheme((t) => ({ ...t, backgroundImage: null }));
   };
+
+  // ── Per-slide images (paste / drop / browse) ─────────────────────────────
+  /** Rewrite the draft's image list. The one funnel every image edit — add,
+   *  move, resize, remove — goes through, so the dirty check and preview can't
+   *  drift from what's stored. */
+  const setImages = (next: SlideImage[]) => setDraftContent((c) => ({ ...c, images: next }));
+
+  /** File → data URL → placed image on THIS slide. Shared by all the ways an
+   *  image arrives (drop, paste, browse), mirroring readLogo. A hidden probe
+   *  decodes the natural pixel size so the first placement preserves the image's
+   *  own aspect; the new image is selected so its handles are ready immediately.
+   *  A GIF is just an image/* here — it stores and animates like any other.
+   *
+   *  `at` (normalised 0..1) is the drop point when the image was dropped ONTO the
+   *  preview — the image is then centred there instead of on the stage, so it
+   *  lands where the cursor let go. */
+  const addImageFile = (file: File, at?: { x: number; y: number }) => {
+    if (!file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : null;
+      if (!src) return;
+      const probe = new Image();
+      const place = (naturalW: number, naturalH: number) => {
+        const id = newSlideImageId();
+        setDraftContent((c) => {
+          const current = c.images ?? [];
+          if (current.length >= MAX_SLIDE_IMAGES) return c;
+          const base = defaultImagePlacement(naturalW, naturalH);
+          // Centre on the drop point when one was given, then clamp on stage.
+          const placed = at
+            ? clampImageRect({ id, src, ...base, x: at.x - base.w / 2, y: at.y - base.h / 2 })
+            : { id, src, ...base };
+          return { ...c, images: [...current, placed] };
+        });
+        setSelectedImageId(id);
+      };
+      probe.onload = () => place(probe.naturalWidth, probe.naturalHeight);
+      // A probe that won't decode (a corrupt file) still places at a square
+      // default rather than silently dropping the user's paste.
+      probe.onerror = () => place(0, 0);
+      probe.src = src;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  /** Take every image off a paste/drop/browse payload. Tolerant of several files
+   *  at once (browse + drop allow multi); a shared drop point nudges each so they
+   *  don't stack pixel-perfect on top of one another. */
+  const addImageFiles = (files: FileList | File[] | null | undefined, at?: { x: number; y: number }) => {
+    const list = [...(files ?? [])].filter((f) => f.type.startsWith('image/'));
+    list.forEach((f, i) => addImageFile(f, at ? { x: at.x + i * 0.03, y: at.y + i * 0.03 } : undefined));
+  };
+
+  const removeImage = (id: string) => {
+    setDraftContent((c) => ({ ...c, images: (c.images ?? []).filter((im) => im.id !== id) }));
+    setSelectedImageId((s) => (s === id ? null : s));
+  };
+
+  // Paste-anywhere: while the Content tab is open, Cmd/Ctrl+V drops a clipboard
+  // image onto the slide from ANYWHERE in the modal — you don't have to find and
+  // focus a drop zone first. Pastes INTO a text field (title/bullets) are left
+  // alone so typing still works; only a clipboard that actually holds an image is
+  // intercepted. One listener on the dialog is why the panel drop zone no longer
+  // needs its own onPaste (which would double-add).
+  useEffect(() => {
+    if (tab !== 'content') return;
+    const el = dialogRef.current;
+    if (!el) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      const item = [...(e.clipboardData?.items ?? [])].find((it) => it.type.startsWith('image/'));
+      const file = item?.getAsFile();
+      if (!file) return;
+      e.preventDefault();
+      addImageFile(file);
+    };
+    el.addEventListener('paste', onPaste);
+    return () => el.removeEventListener('paste', onPaste);
+    // addImageFile only closes over stable setState + pure helpers, so keying the
+    // listener on the tab alone is safe — no need to rebind it on every keystroke.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   // Escape closes — a modal that traps you is worse than no modal.
   //
@@ -481,6 +750,8 @@ export function DesignStudio({
   const slideColourPinned =
     draftOverrides.background !== undefined ||
     draftOverrides.accent !== undefined ||
+    draftOverrides.accent2 !== undefined ||
+    draftOverrides.accent3 !== undefined ||
     draftOverrides.foreground !== undefined;
   const slideMotionPinned =
     draftOverrides.revealMode !== undefined ||
@@ -500,10 +771,23 @@ export function DesignStudio({
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, transition: transition ?? t.transition }));
     else setDraftOverrides((o) => ({ ...o, transition: transition === AUTO_TRANSITION ? undefined : transition }));
   };
-  const setColor = (key: 'background' | 'accent' | 'foreground', value: string | undefined) => {
+  const setColor = (
+    key: 'background' | 'accent' | 'accent2' | 'accent3' | 'foreground',
+    value: string | undefined,
+  ) => {
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, [key]: value ?? t[key] }));
     else setDraftOverrides((o) => ({ ...o, [key]: value }));
   };
+  // Add or remove an EXTRA accent on the deck palette (structural — how many
+  // colours the wash blends). Deck scope only: per-slide you recolour the
+  // accents the deck defined, you don't change their count. Removing accent 2
+  // takes accent 3 with it so the palette never has a gap.
+  const setDeckExtra = (slot: 2 | 3, value: string | undefined) =>
+    setDraftTheme((t) => {
+      const next: DeckTheme = { ...t, [slot === 2 ? 'accent2' : 'accent3']: value };
+      if (slot === 2 && value === undefined) next.accent3 = undefined;
+      return next;
+    });
   // The colour effect and the motion "feel" are deck values a slide can pin,
   // with the SAME precedence as colours: an override wins, else the deck. At
   // slide scope `undefined` clears the pin (follow the deck again); at deck scope
@@ -528,7 +812,14 @@ export function DesignStudio({
   };
   /** Clear the per-slide COLOUR pins so the slide follows the deck palette. */
   const clearSlideColours = () =>
-    setDraftOverrides((o) => ({ ...o, background: undefined, accent: undefined, foreground: undefined }));
+    setDraftOverrides((o) => ({
+      ...o,
+      background: undefined,
+      accent: undefined,
+      accent2: undefined,
+      accent3: undefined,
+      foreground: undefined,
+    }));
   /** Clear the per-slide MOTION pins so the slide follows the deck feel. */
   const clearSlideMotion = () =>
     setDraftOverrides((o) => ({ ...o, revealMode: undefined, staggerFrames: undefined, spring: undefined }));
@@ -541,7 +832,15 @@ export function DesignStudio({
   // back to what it already was still counted as a change. Both of these make
   // the Apply button lie about whether anything is actually pending.
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-  const contentDirty = !same(draftContent, { title: slide.title, headline: slide.headline, bullets: slide.bullets });
+  // The images baseline must be the slide's own list (defaulted to []), or a
+  // slide that never had images would read as dirty the moment the modal opens —
+  // draftContent seeds `images: slide.images ?? []`, so the baseline matches it.
+  const contentDirty = !same(draftContent, {
+    title: slide.title,
+    headline: slide.headline,
+    bullets: slide.bullets,
+    images: slide.images ?? [],
+  });
   const dirty = !same(draftTheme, theme) || !same(draftOverrides, slide.overrides ?? {}) || contentDirty;
 
   /** A theme with one field swapped, for rendering a "what would this look like" swatch. */
@@ -602,15 +901,194 @@ export function DesignStudio({
 
         {/* ── Live preview of the pending draft ───────────────────────────── */}
         <div className="pv-modal-preview">
-          <div className="pv-preview-stage">
-            <SlideThumb slide={previewSlide} theme={draftTheme} icons={icons} logo={draftLogo} width={280} />
+          <div
+            ref={previewStageRef}
+            className={`pv-preview-stage ${imageEditing && previewDragOver ? 'drop-active' : ''}`}
+            style={{ width: stageW }}
+            // Drop an image ONTO the preview (Content tab): it lands where you let
+            // go, not in a panel below. Drag events are separate from the pointer
+            // events the overlay uses, so both coexist on the same element.
+            onDragOver={
+              imageEditing
+                ? (e) => {
+                    e.preventDefault();
+                    setPreviewDragOver(true);
+                  }
+                : undefined
+            }
+            onDragLeave={imageEditing ? () => setPreviewDragOver(false) : undefined}
+            onDrop={
+              imageEditing
+                ? (e) => {
+                    e.preventDefault();
+                    setPreviewDragOver(false);
+                    const rect = previewStageRef.current?.getBoundingClientRect();
+                    const at = rect
+                      ? {
+                          x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
+                          y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+                        }
+                      : undefined;
+                    addImageFiles(e.dataTransfer.files, at);
+                  }
+                : undefined
+            }
+          >
+            <SlideThumb
+              slide={previewSlide}
+              theme={draftTheme}
+              icons={icons}
+              logo={draftLogo}
+              slideImages={draftSlideImages}
+              width={stageW}
+            />
+            {/* GIFs loop natively as DOM <img> over the thumb canvas (which can't
+                loop one). Under the drag overlay so its handles stay clickable. */}
+            <SlideGifOverlay images={draftImages} style={{ top: 2, left: 2, width: stageW, height: stageH }} />
             {tab === 'brand' && scope === 'deck' && (draftTheme.logoImage || draftTheme.logoText) && (
               <LogoDragOverlay theme={draftTheme} setTheme={setDraftTheme} logo={draftLogo} />
             )}
+            {/* Place images right on the preview whenever the Content tab is open
+                and there are any — drag to move, corner to resize, × to remove.
+                The stage itself stays CLEAN (no hint painted over the slide); the
+                add affordance lives in the toolbar beneath. */}
+            {imageEditing && draftImages.length > 0 && (
+              <SlideImageOverlay
+                images={draftImages}
+                selectedId={selectedImageId}
+                onSelect={setSelectedImageId}
+                onChange={setImages}
+                onRemove={removeImage}
+                stageW={stageW}
+                stageH={stageH}
+              />
+            )}
           </div>
+
+          {/* ── Image toolbar, DIRECTLY under the preview ──────────────────
+              The add affordance sits below the canvas (not over it), with the
+              expand toggle as a compact icon button at the end of the row — a
+              media toolbar, the conventional home for "act on the thing above". */}
+          {imageEditing && (
+            <div className="pv-image-tools" style={{ width: stageW }}>
+              {draftImages.length < MAX_SLIDE_IMAGES ? (
+                <div
+                  className={`pv-image-drop ${imageDragOver ? 'over' : ''}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Add an image: drop a file, paste, or click to browse"
+                  onClick={() => imageFileRef.current?.click()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      imageFileRef.current?.click();
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setImageDragOver(true);
+                  }}
+                  onDragLeave={() => setImageDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setImageDragOver(false);
+                    addImageFiles(e.dataTransfer.files);
+                  }}
+                >
+                  <input
+                    ref={imageFileRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      addImageFiles(e.target.files);
+                      e.target.value = ''; // allow re-picking the same file
+                    }}
+                  />
+                  <ImageIcon size={16} />
+                  <span>
+                    Drop, paste, or <b>click</b> to add an image or GIF
+                  </span>
+                </div>
+              ) : (
+                <p className="pv-note pv-image-max">Most images reached ({MAX_SLIDE_IMAGES}) — remove one to add another.</p>
+              )}
+              <button
+                type="button"
+                className="iconbtn pv-image-expand"
+                onClick={() => setPreviewExpanded((v) => !v)}
+                aria-pressed={previewExpanded}
+                aria-label={previewExpanded ? 'Collapse preview' : 'Expand preview'}
+                title={previewExpanded ? 'Shrink the preview' : 'Enlarge the preview to arrange images'}
+              >
+                {previewExpanded ? <MinimizeIcon size={16} /> : <MaximizeIcon size={16} />}
+              </button>
+            </div>
+          )}
+
+          {/* Thumbnail strip: select an image (arms its on-preview handles) or
+              remove it. Horizontal so it hugs the preview without growing tall. */}
+          {imageEditing && draftImages.length > 0 && (
+            <div className="pv-image-strip" style={{ width: stageW }}>
+              {draftImages.map((im, i) => (
+                <div key={im.id} className={`pv-image-chip ${im.id === selectedImageId ? 'sel' : ''}`}>
+                  <button
+                    type="button"
+                    className="pv-image-chip-pick"
+                    aria-label={`Select image ${i + 1}`}
+                    aria-pressed={im.id === selectedImageId}
+                    onClick={() => setSelectedImageId(im.id)}
+                  >
+                    <img src={im.src} alt="" />
+                    {/* Honest per-image status: "▶ N" once the frame decoder
+                        finds N animation frames, else "still" (one frame — a
+                        plain photo, or a web/Google-Images thumbnail that only
+                        animates on hover, never as a file). A "still" image can't
+                        move in the preview or the export — there's nothing to
+                        play. Add the actual .gif file to get "▶ N". */}
+                    {(() => {
+                      const d = draftSlideImages.get(im.id);
+                      const label = !d ? '…' : d.animated ? `▶ ${d.frames.length}` : 'still';
+                      const title = !d
+                        ? 'Reading image…'
+                        : d.animated
+                          ? `Animated GIF — ${d.frames.length} frames`
+                          : 'Single frame — this image is static and will not animate. Web/Google-Images thumbnails are stills; add the actual .gif file instead.';
+                      return (
+                        <span className={`pv-image-badge ${d?.animated ? 'anim' : ''}`} title={title}>
+                          {label}
+                        </span>
+                      );
+                    })()}
+                  </button>
+                  <button
+                    type="button"
+                    className="pv-image-chip-del"
+                    aria-label={`Remove image ${i + 1}`}
+                    title="Remove image"
+                    onClick={() => removeImage(im.id)}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {imageEditing && draftImages.length > 0 && (
+            <p className="pv-note pv-image-caption" style={{ width: stageW }}>
+              Drag on the preview to move · drag a corner to resize. A <b>▶ N</b> badge means an animated GIF;{' '}
+              <b>still</b> means a single frame (web thumbnails are stills — add the actual .gif file to animate).
+            </p>
+          )}
+
           {scope === 'slide' && slidePinned && (
-            <button className="btn ghost pv-reset" onClick={() => setDraftOverrides({})}>
-              Follow deck again
+            <button
+              className="btn ghost pv-reset pv-follow-deck"
+              onClick={() => setDraftOverrides({})}
+              title="Clear this slide's pins so it follows the deck theme again"
+            >
+              <ResetIcon size={14} /> Follow deck again
             </button>
           )}
         </div>
@@ -706,6 +1184,11 @@ export function DesignStudio({
                   </button>
                 )}
               </div>
+
+              {/* Images are added + arranged in the toolbar directly under the
+                  preview (see .pv-image-tools) — kept there so the drop target
+                  sits right beneath where the image lands, not buried in this
+                  form beneath the text fields. */}
 
               {/* Split into more slides from the raw source — highlight spans,
                   generate a child slide per highlight. The audio is untouched;
@@ -881,6 +1364,119 @@ export function DesignStudio({
                   />
                 </label>
               </div>
+
+              {/* ── Extra accents ─────────────────────────────────────────────
+                  Optional 2nd/3rd accents that BLEND INTO THE COLOUR WASH (the
+                  Effect below) — they don't recolour any one element, they add
+                  colours to the background gradient. HOW MANY the palette has is
+                  a deck decision (add/remove lives here at deck scope, in order);
+                  a slide can only RECOLOUR the accents the deck defined, matching
+                  how the primary colours already behave. */}
+              <h4 className="pv-group-title" style={{ marginTop: 8 }}>
+                Wash accents
+                <span className="pv-note-inline"> — extra colours blended into the Effect below</span>
+              </h4>
+              {scope === 'deck' ? (
+                <>
+                  <div className="pv-row">
+                    {draftTheme.accent2 !== undefined && (
+                      <div className="pv-field pv-field-removable">
+                        <span>Accent 2</span>
+                        <div className="pv-swatch-wrap">
+                          <input
+                            type="color"
+                            value={draftTheme.accent2}
+                            onChange={(e) => setColor('accent2', e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="pv-swatch-remove"
+                            title="Remove accent 2"
+                            aria-label="Remove accent 2"
+                            onClick={() => setDeckExtra(2, undefined)}
+                          >
+                            <CloseIcon size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {draftTheme.accent2 !== undefined && draftTheme.accent3 !== undefined && (
+                      <div className="pv-field pv-field-removable">
+                        <span>Accent 3</span>
+                        <div className="pv-swatch-wrap">
+                          <input
+                            type="color"
+                            value={draftTheme.accent3}
+                            onChange={(e) => setColor('accent3', e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="pv-swatch-remove"
+                            title="Remove accent 3"
+                            aria-label="Remove accent 3"
+                            onClick={() => setDeckExtra(3, undefined)}
+                          >
+                            <CloseIcon size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {/* Add in order — no Accent 3 without Accent 2. Seed each new
+                        one from the colour before it so it starts visible, then
+                        the user nudges it. Hidden once the palette is full. */}
+                    {draftTheme.accent2 === undefined ? (
+                      <button type="button" className="pv-swatch-add" onClick={() => setDeckExtra(2, draftTheme.accent)}>
+                        <PlusIcon size={14} />
+                        <span>Add accent</span>
+                      </button>
+                    ) : draftTheme.accent3 === undefined ? (
+                      <button
+                        type="button"
+                        className="pv-swatch-add"
+                        onClick={() => setDeckExtra(3, draftTheme.accent2!)}
+                      >
+                        <PlusIcon size={14} />
+                        <span>Add accent</span>
+                      </button>
+                    ) : null}
+                  </div>
+                  {draftTheme.accent2 === undefined && (
+                    <p className="pv-note">Add a colour to blend a two- or three-tone gradient into the wash.</p>
+                  )}
+                </>
+              ) : draftTheme.accent2 !== undefined ? (
+                <>
+                  <div className="pv-row">
+                    <label className="pv-field">
+                      <span>Accent 2</span>
+                      <input
+                        type="color"
+                        value={draftOverrides.accent2 ?? draftTheme.accent2}
+                        onChange={(e) => setColor('accent2', e.target.value)}
+                      />
+                    </label>
+                    {draftTheme.accent3 !== undefined && (
+                      <label className="pv-field">
+                        <span>Accent 3</span>
+                        <input
+                          type="color"
+                          value={draftOverrides.accent3 ?? draftTheme.accent3}
+                          onChange={(e) => setColor('accent3', e.target.value)}
+                        />
+                      </label>
+                    )}
+                  </div>
+                  <p className="pv-note">
+                    Recolour this slide's wash accents. Add or remove accents for the whole deck under{' '}
+                    <strong>Whole deck</strong>.
+                  </p>
+                </>
+              ) : (
+                <p className="pv-note">
+                  No extra wash accents yet — add them for the whole deck under <strong>Whole deck</strong>.
+                </p>
+              )}
+
               {scope === 'slide' && slideColourPinned && (
                 <button className="btn ghost pv-reset" onClick={clearSlideColours}>
                   Use deck colours

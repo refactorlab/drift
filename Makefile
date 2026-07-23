@@ -917,7 +917,7 @@ llm-docker:                             ## curl-test Docker Model Runner (http:/
 
 ### Drift Chrome extension — side-panel app (drift-chrome-extension/)
 
-.PHONY: extension-dev extension-build extension-prod extension-test extension-install extension-kill extension-release extension-cws-exchange extension-wasm extension-tts extension-doctor
+.PHONY: extension-dev extension-build extension-prod extension-test extension-install extension-kill extension-release extension-share extension-cws-exchange extension-wasm extension-tts extension-doctor
 
 extension-dev: ## Run the Chrome extension in dev with HOT-RELOAD (Vite + CRXJS) — stages the scanner wasm first, then load drift-chrome-extension/dist unpacked
 	@printf "$(BLUE)▶$(RESET) Chrome extension dev server (HMR)\n"
@@ -951,6 +951,17 @@ extension-install: ## Install the Chrome extension npm deps
 extension-release: ## Build the Chrome Web Store release bundle → drift-chrome-extension/release/ (zip + store images)
 	@printf "$(BLUE)▶$(RESET) Chrome extension Web Store release\n"
 	@$(MAKE) --no-print-directory -C drift-chrome-extension release
+
+extension-share: ## Package the Chrome extension into ONE file to hand a friend → drift-chrome-extension/release/drift-lens.zip (+ load-unpacked instructions)
+	@printf "$(BLUE)▶$(RESET) packaging Chrome extension → single zip for sideloading\n"
+	@$(MAKE) --no-print-directory -C drift-chrome-extension zip
+	@printf "\n$(GREEN)✓ Send this ONE file:$(RESET) $(CYAN)$(CURDIR)/drift-chrome-extension/release/drift-lens.zip$(RESET)\n"
+	@printf "\n$(GREEN)Tell your friend:$(RESET)\n"
+	@printf "  1. Unzip drift-lens.zip into a folder.\n"
+	@printf "  2. Open $(CYAN)chrome://extensions$(RESET) in Chrome.\n"
+	@printf "  3. Turn on $(YELLOW)Developer mode$(RESET) (top-right toggle).\n"
+	@printf "  4. Click $(YELLOW)Load unpacked$(RESET) and select the unzipped folder.\n"
+	@printf "  5. Open a GitHub pull request, then click the extension's toolbar icon.\n\n"
 
 extension-cws-exchange: ## Exchange an OAuth CODE → CWS refresh token (writes .env). Usage: make extension-cws-exchange CODE='4/0...' [CWS_REDIRECT_URI=http://localhost]
 	@printf "$(BLUE)▶$(RESET) Chrome Web Store: exchanging OAuth code for a refresh token\n"

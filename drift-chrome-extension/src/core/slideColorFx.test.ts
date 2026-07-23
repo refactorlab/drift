@@ -5,6 +5,7 @@ import {
   getColorEffect,
   effectAngle,
   gradientLine,
+  washStops,
 } from './slideColorFx';
 
 describe('the colour-effect catalogue', () => {
@@ -67,6 +68,84 @@ describe('effectAngle — where the animation lives', () => {
 
   it('treats negative time as 0 rather than winding backwards', () => {
     expect(effectAngle(drift, -5)).toBe(effectAngle(drift, 0));
+  });
+});
+
+describe('washStops — the accent blend', () => {
+  const A = '#111111';
+  const B = '#222222';
+  const C = '#333333';
+  const BG = '#000000';
+  const I = 0.3;
+
+  it('paints nothing with no accents or zero intensity', () => {
+    expect(washStops('linear', [], BG, I)).toEqual([]);
+    expect(washStops('linear', [A], BG, 0)).toEqual([]);
+    // A falsy/empty hex is filtered out, not painted as black.
+    expect(washStops('linear', ['', ''], BG, I)).toEqual([]);
+  });
+
+  // BACKWARD COMPAT: a single accent must reproduce the original one-colour wash
+  // byte-for-byte, per shape — this is what keeps pre-existing decks (and the
+  // render snapshots) identical.
+  it('reproduces the original single-accent LINEAR wash (accent → transparent accent)', () => {
+    expect(washStops('linear', [A], BG, I)).toEqual([
+      { offset: 0, hex: A, alpha: I },
+      { offset: 1, hex: A, alpha: 0 },
+    ]);
+  });
+
+  it('reproduces the original single-accent RADIAL wash (accent → transparent background)', () => {
+    expect(washStops('radial', [A], BG, I)).toEqual([
+      { offset: 0, hex: A, alpha: I },
+      { offset: 1, hex: BG, alpha: 0 },
+    ]);
+  });
+
+  it('reproduces the original single-accent CONIC sweep (accent → clear → accent)', () => {
+    expect(washStops('conic', [A], BG, I)).toEqual([
+      { offset: 0, hex: A, alpha: I },
+      { offset: 0.5, hex: A, alpha: 0 },
+      { offset: 1, hex: A, alpha: I },
+    ]);
+  });
+
+  it('spreads multiple accents across a linear wash, fading out at the far edge', () => {
+    const stops = washStops('linear', [A, B], BG, I);
+    expect(stops).toEqual([
+      { offset: 0, hex: A, alpha: I },
+      { offset: 0.5, hex: B, alpha: I },
+      { offset: 1, hex: B, alpha: 0 },
+    ]);
+    // Every real accent is present at full intensity; only the trailing stop fades.
+    expect(stops.filter((s) => s.alpha === I).map((s) => s.hex)).toEqual([A, B]);
+  });
+
+  it('places three accents evenly then fades, for linear', () => {
+    const stops = washStops('linear', [A, B, C], BG, I);
+    expect(stops.map((s) => s.offset)).toEqual([0, 1 / 3, 2 / 3, 1]);
+    expect(stops.map((s) => s.hex)).toEqual([A, B, C, C]);
+    expect(stops.at(-1)!.alpha).toBe(0);
+  });
+
+  it('loops a multi-accent conic back to the first colour so the seam is invisible', () => {
+    const stops = washStops('conic', [A, B, C], BG, I);
+    expect(stops.at(0)).toEqual({ offset: 0, hex: A, alpha: I });
+    expect(stops.at(-1)).toEqual({ offset: 1, hex: A, alpha: I });
+    // No transparent gap once there are real colours to travel between.
+    expect(stops.every((s) => s.alpha === I)).toBe(true);
+  });
+
+  it('keeps every offset within [0,1] and ascending', () => {
+    for (const mode of ['linear', 'radial', 'conic'] as const) {
+      for (const accents of [[A], [A, B], [A, B, C]]) {
+        const stops = washStops(mode, accents, BG, I);
+        const offs = stops.map((s) => s.offset);
+        expect(Math.min(...offs), mode).toBeGreaterThanOrEqual(0);
+        expect(Math.max(...offs), mode).toBeLessThanOrEqual(1);
+        expect([...offs].sort((a, b) => a - b), mode).toEqual(offs);
+      }
+    }
   });
 });
 

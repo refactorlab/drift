@@ -221,6 +221,36 @@ export interface SlideContent {
   layout: SlideLayout;
 }
 
+/** A user-placed image on a slide (pasted, dropped, or picked). Stored as a data
+ *  URI so it travels with the deck through the same structured-clone save/load
+ *  path the logo and background already use — no new persistence to write.
+ *
+ *  Geometry is a rectangle NORMALISED to the 1280×720 stage (0..1, top-left plus
+ *  size), so it survives any preview scale and lands identically in the export.
+ *  The pure maths (default placement, clamping, contain-fit) live in
+ *  {@link ./slideImages}; the decode + drawImage live on the render path exactly
+ *  like the logo. */
+export interface SlideImage {
+  /** Stable id — React key, selection target, and the key the decoded-bitmap
+   *  map is keyed on (never the huge data URI). */
+  id: string;
+  /** Data URI (png/jpeg/webp/gif). A GIF animates while the deck PLAYS — the
+   *  browser ticks the <img> the canvas samples — and shows a single frame in a
+   *  paused preview or a still export. */
+  src: string;
+  /** Top-left corner, normalised 0..1 of the stage. */
+  x: number;
+  y: number;
+  /** Box size, normalised 0..1 of the stage width/height. */
+  w: number;
+  h: number;
+  /** Natural pixel aspect (width / height), captured at add time so resizing can
+   *  stay distortion-free without re-decoding the bitmap. */
+  aspect: number;
+  /** Optional accessible description, surfaced in the editor's list. */
+  alt?: string;
+}
+
 /** Per-slide style overrides. Undefined means "inherit the deck theme" — that
  *  distinction matters, because changing the theme must still move every slide
  *  the user hasn't explicitly pinned. */
@@ -229,6 +259,10 @@ export interface SlideOverrides {
   transition?: TransitionType;
   background?: string;
   accent?: string;
+  /** Per-slide secondary/tertiary accents that blend into the colour wash. Unset
+   *  = follow the deck's palette; set = recolour this slide's wash. */
+  accent2?: string;
+  accent3?: string;
   /** Per-slide text colour. Falls back to the deck's foreground when unset. */
   foreground?: string;
   /** Per-slide colour effect id. Unset = follow the deck; 'none' pins "no wash". */
@@ -256,6 +290,11 @@ export interface Slide extends SlideContent {
    *  deterministic fallback. Surfaced in the UI so the user knows what to trust. */
   fromBrain: boolean;
   overrides: SlideOverrides;
+  /** User-placed images on this slide (paste / drop / browse). Optional — like
+   *  {@link SlideContent} it is absent on every deck authored before the feature
+   *  and on any slide the user never added one to, so the whole render/serialise
+   *  path treats "no images" as the empty case. */
+  images?: SlideImage[];
 }
 
 // ── Deterministic fallback ───────────────────────────────────────────────────

@@ -78,6 +78,75 @@ export function effectAngle(effect: ColorEffect, time: number): number {
   return base + turnsPerSecond * Math.max(0, time) * 360;
 }
 
+/**
+ * The gradient SHAPE actually drawn, which is not quite the same as the
+ * {@link GradientDirection}: `conic` degrades to `linear` where the canvas
+ * lacks `createConicGradient`, and the stop layout differs per shape. The
+ * renderer resolves the direction to one of these before asking for stops.
+ */
+export type WashMode = 'linear' | 'radial' | 'conic';
+
+/** One colour stop for the wash: a source colour (`hex`, still opaque) and the
+ *  `alpha` to paint it at. The renderer turns this into `addColorStop`. Keeping
+ *  the hex + alpha separate (rather than a pre-mixed rgba) lets the geometry
+ *  stay DOM-free while the hex→rgba parsing lives with the canvas. */
+export interface WashStop {
+  offset: number;
+  hex: string;
+  alpha: number;
+}
+
+/**
+ * Colour stops for the accent wash — the heart of the multi-accent feature.
+ *
+ * `accents` is the resolved palette, primary first (1–3 entries). With a SINGLE
+ * accent this reproduces the original one-colour wash byte-for-byte, so every
+ * deck built before extra accents existed renders identically:
+ *   • linear  — accent → transparent-accent
+ *   • radial  — accent → transparent-BACKGROUND (the background hue at the rim is
+ *               what the old radial faded to; keeping it preserves the mix)
+ *   • conic   — accent → clear → accent (the light-travelling sweep)
+ *
+ * With two or three accents the wash blends BETWEEN them: they spread evenly
+ * across the gradient, then linear/radial fade out at the far edge while conic
+ * loops back to the first accent for a seamless rotation. Empty `accents`
+ * yields no stops (the caller skips painting).
+ */
+export function washStops(
+  mode: WashMode,
+  accents: string[],
+  background: string,
+  intensity: number,
+): WashStop[] {
+  const palette = accents.filter((c): c is string => !!c);
+  if (palette.length === 0 || intensity <= 0) return [];
+  const n = palette.length;
+
+  if (mode === 'conic') {
+    // A loop: the last stop must equal the first so the seam is invisible while
+    // it rotates. One accent keeps the original accent→clear→accent sweep.
+    if (n === 1) {
+      return [
+        { offset: 0, hex: palette[0], alpha: intensity },
+        { offset: 0.5, hex: palette[0], alpha: 0 },
+        { offset: 1, hex: palette[0], alpha: intensity },
+      ];
+    }
+    const stops = palette.map((hex, i) => ({ offset: i / n, hex, alpha: intensity }));
+    stops.push({ offset: 1, hex: palette[0], alpha: intensity });
+    return stops;
+  }
+
+  // linear + radial: accents spread across [0, (n-1)/n], then fade to nothing at
+  // the far edge. n === 1 collapses to a single accent stop at 0 — exactly the
+  // original two-stop wash. Radial fades to the background hue (as it always
+  // has); linear fades to the trailing accent so the wash dissolves into itself.
+  const fadeHex = mode === 'radial' ? background : palette[n - 1];
+  const stops = palette.map((hex, i) => ({ offset: n === 1 ? 0 : i / n, hex, alpha: intensity }));
+  stops.push({ offset: 1, hex: fadeHex, alpha: 0 });
+  return stops;
+}
+
 /** Endpoints of a linear gradient running through the stage centre at `angleDeg`,
  *  reaching the stage edges. Pure — the renderer feeds these to
  *  createLinearGradient. Length is clamped to the stage so the colour stops land
