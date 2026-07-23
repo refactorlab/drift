@@ -25,7 +25,7 @@ import { resolveSlideStyle } from './slideTheme';
 import { formatTimecode, type SectionTiming } from './slideTiming';
 import { CUE_HEADLINE, CUE_RULE, CUE_TITLE, cueBullet, cueLink, type SlideCues } from './slideChoreography';
 import { getVisualStyle, type VisualStyle } from './slideStyles';
-import { getColorEffect, effectAngle, gradientLine, type ColorEffect } from './slideColorFx';
+import { getColorEffect, effectAngle, gradientLine, washStops, type ColorEffect, type WashMode } from './slideColorFx';
 
 /** 720p — the standard the canvas, the preview, and the MP4 all agree on. */
 export const STAGE_WIDTH = 1280;
@@ -39,6 +39,25 @@ export const FPS = 30;
  *  existed (or one hand-authored in a test) still renders exactly as it did. */
 export type TimedSlide = Slide & Omit<SectionTiming, 'sectionIndex'> & { cues?: SlideCues };
 
+/** One frame of an animated image, with how long it shows (ms). */
+export interface DecodedImageFrame {
+  bitmap: CanvasImageSource;
+  durationMs: number;
+}
+
+/**
+ * A decoded per-slide image, ready to draw. Either a single still (PNG/JPEG, or a
+ * GIF/WebP the decoder found to hold one frame) or an ANIMATED strip of frames
+ * with per-frame durations and a total loop length — so a GIF loops on the canvas
+ * (in the preview AND the exported video), which a plain `<img>` drawn once never
+ * does. `width`/`height` are the natural pixel size, stored so the contain-fit
+ * draw doesn't branch on the source kind. Produced off the render path in
+ * useRenderAssets (ImageDecoder), like the logo and background.
+ */
+export type DecodedSlideImage =
+  | { animated: false; source: CanvasImageSource; width: number; height: number }
+  | { animated: true; frames: DecodedImageFrame[]; totalMs: number; width: number; height: number };
+
 /** Everything the renderer needs beyond the deck itself. */
 export interface RenderAssets {
   theme: DeckTheme;
@@ -50,6 +69,25 @@ export interface RenderAssets {
    *  under a scrim (theme.backgroundImageScrim) so text stays readable. Decoded
    *  off the render path in useRenderAssets, like the logo. */
   background?: HTMLImageElement | null;
+  /** Pre-decoded per-slide images, keyed by SlideImage.id (never the data URI).
+   *  A missing id simply draws nothing — the slide's `images` still list it, but
+   *  its bitmap is either still decoding or failed, and a placed image must never
+   *  be able to abort a frame. Decoded off the render path in useRenderAssets. */
+  slideImages?: Map<string, DecodedSlideImage>;
+}
+
+/** Which frame of an animated image shows at `ms` into its (looping) timeline. */
+export function frameAtMs(dec: Extract<DecodedSlideImage, { animated: true }>, ms: number): CanvasImageSource {
+  const { frames, totalMs } = dec;
+  if (frames.length === 1 || totalMs <= 0) return frames[0].bitmap;
+  // Wrap into [0, totalMs) so the GIF loops; the extra +totalMs guards a caller
+  // that passes a negative clock.
+  let t = ((ms % totalMs) + totalMs) % totalMs;
+  for (const f of frames) {
+    if (t < f.durationMs) return f.bitmap;
+    t -= f.durationMs;
+  }
+  return frames[frames.length - 1].bitmap;
 }
 
 // ── Pure timing/easing helpers ───────────────────────────────────────────────
@@ -616,35 +654,40 @@ function paintColorEffect(
   ctx: CanvasRenderingContext2D,
   effect: ColorEffect,
   background: string,
-  accent: string,
+  accents: string[],
   time: number,
 ): void {
   if (effect.intensity <= 0) return;
   const cx = STAGE_WIDTH / 2;
   const cy = STAGE_HEIGHT / 2;
   const angle = effectAngle(effect, time);
-  ctx.save();
 
-  if (effect.direction === 'radial') {
-    const g = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.hypot(cx, cy));
-    g.addColorStop(0, withAlpha(accent, effect.intensity));
-    g.addColorStop(1, withAlpha(background, 0));
-    ctx.fillStyle = g;
-  } else if (effect.direction === 'conic' && typeof ctx.createConicGradient === 'function') {
-    const g = ctx.createConicGradient((angle * Math.PI) / 180, cx, cy);
-    // A sweep: accent → clear → accent, so a rotating start-angle reads as light
-    // travelling around the frame (the 'aurora' animation).
-    g.addColorStop(0, withAlpha(accent, effect.intensity));
-    g.addColorStop(0.5, withAlpha(accent, 0));
-    g.addColorStop(1, withAlpha(accent, effect.intensity));
-    ctx.fillStyle = g;
+  // Resolve the direction to the shape we can ACTUALLY draw: conic degrades to a
+  // linear wash where the canvas lacks createConicGradient (older engines, the
+  // test fakes). washStops then lays out the colour stops for that shape — with
+  // one accent this is pixel-identical to the original single-colour wash; with
+  // more it blends between them.
+  const mode: WashMode =
+    effect.direction === 'radial'
+      ? 'radial'
+      : effect.direction === 'conic' && typeof ctx.createConicGradient === 'function'
+        ? 'conic'
+        : 'linear';
+  const stops = washStops(mode, accents, background, effect.intensity);
+  if (stops.length === 0) return;
+
+  ctx.save();
+  let g: CanvasGradient;
+  if (mode === 'radial') {
+    g = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.hypot(cx, cy));
+  } else if (mode === 'conic') {
+    g = ctx.createConicGradient((angle * Math.PI) / 180, cx, cy);
   } else {
     const { x0, y0, x1, y1 } = gradientLine(angle, STAGE_WIDTH, STAGE_HEIGHT);
-    const g = ctx.createLinearGradient(x0, y0, x1, y1);
-    g.addColorStop(0, withAlpha(accent, effect.intensity));
-    g.addColorStop(1, withAlpha(accent, 0));
-    ctx.fillStyle = g;
+    g = ctx.createLinearGradient(x0, y0, x1, y1);
   }
+  for (const s of stops) g.addColorStop(s.offset, withAlpha(s.hex, s.alpha));
+  ctx.fillStyle = g;
 
   ctx.fillRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
   ctx.restore();
@@ -772,6 +815,53 @@ function drawLogo(ctx: CanvasRenderingContext2D, theme: DeckTheme, assets: Rende
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillText(theme.logoText, box.x, box.y);
+  ctx.restore();
+}
+
+/**
+ * Draw the slide's user-placed images. Each is drawn contain-fit inside its
+ * normalised box (no distortion — the user sized the box, they expect the whole
+ * picture in it), at the given entrance alpha, in array order so a later image
+ * layers over an earlier one.
+ *
+ * The contain maths are the twin of {@link ./slideImages.containRect} — inlined
+ * here because the renderer must not import that DOM-adjacent module, exactly as
+ * the background draw inlines coverRect. Both the map lookup and the draw are
+ * guarded: a still-decoding or broken bitmap draws nothing rather than throwing.
+ */
+function drawSlideImages(
+  ctx: CanvasRenderingContext2D,
+  slide: TimedSlide,
+  assets: RenderAssets,
+  alpha: number,
+  animMs: number,
+): void {
+  const images = slide.images;
+  if (!images || images.length === 0 || !assets.slideImages) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  for (const im of images) {
+    const dec = assets.slideImages.get(im.id);
+    if (!dec) continue;
+    try {
+      // An animated image picks its current frame off the loop clock; a still
+      // draws its one source. Natural size comes off the decoded record, so a
+      // GIF frame and a PNG size the same way.
+      const source = dec.animated ? frameAtMs(dec, animMs) : dec.source;
+      const boxX = im.x * STAGE_WIDTH;
+      const boxY = im.y * STAGE_HEIGHT;
+      const boxW = im.w * STAGE_WIDTH;
+      const boxH = im.h * STAGE_HEIGHT;
+      const iw = dec.width || boxW;
+      const ih = dec.height || boxH;
+      const scale = Math.min(boxW / iw, boxH / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(source, boxX + (boxW - dw) / 2, boxY + (boxH - dh) / 2, dw, dh);
+    } catch {
+      /* skip a broken/half-decoded bitmap — the rest of the frame is unaffected */
+    }
+  }
   ctx.restore();
 }
 
@@ -1918,6 +2008,11 @@ export function renderFrame(
   slides: TimedSlide[],
   time: number,
   assets: RenderAssets,
+  /** Wall clock (ms) that drives ANIMATED image (GIF) frame selection, so a GIF
+   *  loops on its own timeline independent of the paused deck. Omitted on the
+   *  export/test path, where it falls back to `time*1000` — which makes GIFs
+   *  animate across the exported video's frames for free. */
+  nowMs?: number,
 ): void {
   const { theme } = assets;
 
@@ -1986,7 +2081,11 @@ export function renderFrame(
   // Colour effect over the backdrop (and image), under the content. Uses the
   // resolved accent so a per-slide colour override carries the effect with it.
   const effect = getColorEffect(motionTheme.colorEffectId);
-  if (effect.intensity > 0) paintColorEffect(ctx, effect, style.background, style.accent, time);
+  // The resolved accent palette, primary first — a per-slide override moves the
+  // whole wash with it. Absent extras drop out, so a one-accent deck washes with
+  // one colour exactly as before.
+  const washAccents = [style.accent, style.accent2, style.accent3].filter((c): c is string => !!c);
+  if (effect.intensity > 0) paintColorEffect(ctx, effect, style.background, washAccents, time);
 
   const localFrame = Math.max(0, (time - slide.start) * FPS);
   const progress = spring({ frame: localFrame, ...motionTheme.spring });
@@ -2009,6 +2108,16 @@ export function renderFrame(
 
   drawLogo(ctx, theme, assets, kit);
   (LAYOUTS[style.layout] ?? layoutMinimalHero)({ ctx, slide, style, theme: motionTheme, kit, assets, localFrame, time });
+
+  // User-placed images sit ON TOP of the slide's own content, inside the
+  // transition group so they ride the same entrance the text does. They are the
+  // one visual the user positions by hand — showing them above, the way every
+  // slide editor floats an inserted picture, keeps "what I placed is what I see"
+  // true. globalAlpha is reasserted to the entrance value because a layout may
+  // have left it elsewhere; each draw is guarded because, like the background, a
+  // half-decoded bitmap is decoration and must never abort the frame. The GIF
+  // clock is the wall clock when given (so it loops while paused), else deck ms.
+  drawSlideImages(ctx, slide, assets, entrance.alpha, nowMs ?? time * 1000);
 
   ctx.restore();
 

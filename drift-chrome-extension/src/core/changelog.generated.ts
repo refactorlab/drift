@@ -6,6 +6,16 @@ import type { ReleaseNote } from './changelog';
 /** Release notes, newest-first, baked in at build time. */
 export const GENERATED_CHANGELOG: ReleaseNote[] = [
   {
+    version: "0.1.15",
+    date: "2026-07-23",
+    title: "Save every deck you make, and drop images onto any slide",
+    highlights: [
+      "Presentations now auto-save to a browsable library — reopen, replay, and re-edit any past deck, even after you close the side panel or switch tabs.",
+      "Add images and GIFs to a slide by paste, drag-and-drop, or file browse, then move, resize, and delete them right on the preview.",
+      "Placed images render everywhere the slide does — live playback and the exported video.",
+    ],
+  },
+  {
     version: "0.1.14",
     date: "2026-07-22",
     title: "Presentation authoring suite — reshape and re-voice any deck after you generate it",

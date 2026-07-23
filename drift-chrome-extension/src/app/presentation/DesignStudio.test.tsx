@@ -652,3 +652,49 @@ describe('DesignStudio — content editing (unified editor)', () => {
     });
   });
 });
+
+// ── Per-slide images (Content tab) ───────────────────────────────────────────
+// The upload path (FileReader → data URL) is exercised by the geometry + render
+// suites; here we pin the modal's own contract with images that already exist on
+// the slide, so no async file mocking is needed: the add bar sits UNDER the
+// preview, the thumbnail strip + on-preview handles appear, removal flows through
+// Apply, and the bigger-preview toggle works.
+describe('DesignStudio — slide images', () => {
+  afterEach(() => cleanup());
+
+  const withImage: TimedSlide = {
+    ...slide,
+    images: [{ id: 'im1', src: 'data:image/png;base64,AAAA', x: 0.3, y: 0.3, w: 0.4, h: 0.3, aspect: 1.33 }],
+  };
+
+  it('offers the add bar under the preview (not an overlay on the slide)', () => {
+    mount();
+    // The add affordance is a toolbar button under the preview…
+    expect(screen.getByRole('button', { name: /Add an image/i })).toBeTruthy();
+    // …and nothing is painted over the slide itself.
+    expect(screen.queryByText(/Drop or paste an image here/i)).toBeNull();
+  });
+
+  it('shows a thumbnail chip; selecting it arms the on-preview resize handle', () => {
+    mount({ slide: withImage });
+    expect(screen.queryByRole('slider', { name: /Resize image/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Select image 1/i }));
+    expect(screen.getByRole('slider', { name: /Resize image/i })).toBeTruthy();
+  });
+
+  it('removing the image flows through Apply as an empty images list', () => {
+    const { onApply } = mount({ slide: withImage });
+    fireEvent.click(screen.getByRole('button', { name: /Remove image 1/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Apply( changes)?$/ }));
+    // onApply(theme, overrides, content) — the content patch carries images.
+    const content = onApply.mock.calls.at(-1)?.[2];
+    expect(content?.images).toEqual([]);
+  });
+
+  it('toggles the bigger-preview mode via the icon button', () => {
+    mount({ slide: withImage });
+    const expand = screen.getByRole('button', { name: /Expand preview/i });
+    fireEvent.click(expand);
+    expect(screen.getByRole('button', { name: /Collapse preview/i })).toBeTruthy();
+  });
+});

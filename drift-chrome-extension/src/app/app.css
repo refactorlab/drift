@@ -3596,6 +3596,7 @@ html[data-theme='dark'] .pg .pg-seg::before {
 /* Stage — the canvas is authored at 1280×720 and scaled to fit the panel, so
    the preview is a true-to-pixel miniature of the exported video. */
 .pv-canvas-wrap {
+  position: relative; /* containing block for the native-GIF overlay */
   width: 100%;
   /* Height budget first: 16/9 of 38vh is the widest the stage may be, so the
      preview stays a preview and the controls under it stay reachable. */
@@ -3607,6 +3608,22 @@ html[data-theme='dark'] .pg .pg-seg::before {
   border: 1px solid var(--drift-border);
   background: #000;
   flex: none;
+}
+
+/* Native-GIF preview layer (SlideGifOverlay): a real <img> per animated image,
+   laid over the canvas on the same normalised boxes so a GIF LOOPS (canvas2d
+   can't). Never intercepts pointers — the drag/resize overlay sits above it. */
+.pv-gif-layer {
+  position: absolute;
+  pointer-events: none;
+  line-height: 0;
+}
+.pv-gif-fill {
+  inset: 0;
+}
+.pv-gif-layer img {
+  position: absolute;
+  object-fit: contain;
 }
 .pv-canvas {
   display: block;
@@ -3756,6 +3773,55 @@ html[data-theme='dark'] .pg .pg-seg::before {
   background: none;
   cursor: pointer;
 }
+
+/* Extra wash accents — a swatch with a small remove badge, and a dashed
+   "add" tile that reads as a slot you can fill rather than a live control. */
+.pv-swatch-wrap {
+  position: relative;
+  width: 46px;
+}
+.pv-swatch-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--drift-border);
+  border-radius: 50%;
+  background: var(--drift-bg);
+  color: var(--drift-fg-muted);
+  cursor: pointer;
+  line-height: 0;
+}
+.pv-swatch-remove:hover,
+.pv-swatch-remove:focus-visible {
+  border-color: var(--drift-accent);
+  color: var(--drift-fg);
+}
+.pv-swatch-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1.5px dashed var(--drift-border);
+  border-radius: 6px;
+  background: none;
+  color: var(--drift-fg-muted);
+  font: 600 11.5px/1 var(--drift-font);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-2, 0.15s) ease,
+    color var(--dur-2, 0.15s) ease;
+}
+.pv-swatch-add:hover,
+.pv-swatch-add:focus-visible {
+  border-color: var(--drift-accent);
+  color: var(--drift-fg);
+}
 .pv-input {
   width: 100%;
   box-sizing: border-box;
@@ -3865,6 +3931,216 @@ html[data-theme='dark'] .pg .pg-seg::before {
   border: 1.5px solid #fff;
   cursor: nwse-resize;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/* ── Per-slide image placement: preview drag overlay ────────────────────────
+   Mirrors the logo overlay (inset 2px onto the drawn 280×158 stage), but holds
+   several boxes at once; only the SELECTED box shows its border, resize handle
+   and delete button, so an unselected image reads as part of the slide. */
+.pv-image-overlay {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  touch-action: none;
+}
+.pv-image-grab {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1.5px solid transparent;
+  border-radius: 3px;
+  cursor: move;
+}
+.pv-image-grab.sel {
+  border: 1.5px dashed var(--drift-accent);
+  background: color-mix(in srgb, var(--drift-accent) 8%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--drift-accent) 30%, transparent);
+}
+.pv-image-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--drift-accent);
+  border: 1.5px solid #fff;
+  cursor: nwse-resize;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+.pv-image-del {
+  position: absolute;
+  top: -9px;
+  right: -9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--drift-accent);
+  color: #fff;
+  border: 1.5px solid #fff;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/* ── Image toolbar under the preview ────────────────────────────────────────
+   A media toolbar directly beneath the stage: the add/drop zone grows to fill
+   the row, the expand toggle is a fixed square icon button at the end. The whole
+   row is width-matched to the preview (inline width) so it reads as one unit. */
+.pv-image-tools {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.pv-image-drop {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1.5px dashed var(--drift-border);
+  border-radius: 8px;
+  color: var(--drift-fg-muted);
+  cursor: pointer;
+  text-align: center;
+  font-size: 12px;
+}
+.pv-image-drop:hover,
+.pv-image-drop:focus-visible {
+  border-color: var(--drift-accent);
+  color: var(--drift-fg);
+  outline: none;
+}
+.pv-image-drop.over {
+  border-color: var(--drift-accent);
+  background: color-mix(in srgb, var(--drift-accent) 12%, transparent);
+  color: var(--drift-fg);
+}
+.pv-image-drop b {
+  color: var(--drift-fg);
+}
+.pv-image-drop svg {
+  flex: none;
+}
+.pv-image-max {
+  flex: 1;
+  margin: 0;
+  align-self: center;
+  text-align: center;
+}
+/* Expand/collapse: a square icon button matching the drop zone's height, so the
+   toolbar reads as one control strip rather than a button bolted on. */
+.pv-image-expand {
+  flex: none;
+  width: 40px;
+  align-self: stretch;
+}
+.pv-image-expand[aria-pressed='true'] {
+  color: var(--drift-accent);
+  border-color: color-mix(in srgb, var(--drift-accent) 45%, var(--drift-border));
+}
+
+/* Thumbnail strip: compact, horizontal, wraps past the row. Each chip is the
+   thumbnail (select) with a corner × (remove). Selected chip rings in accent. */
+.pv-image-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pv-image-chip {
+  position: relative;
+  flex: none;
+}
+.pv-image-chip-pick {
+  display: block;
+  padding: 0;
+  border: 1.5px solid var(--drift-border);
+  border-radius: 5px;
+  background: none;
+  cursor: pointer;
+  line-height: 0;
+  overflow: hidden;
+}
+.pv-image-chip-pick img {
+  width: 52px;
+  height: 30px;
+  object-fit: cover;
+  background: rgba(0, 0, 0, 0.2);
+  display: block;
+}
+.pv-image-chip.sel .pv-image-chip-pick {
+  border-color: var(--drift-accent);
+  box-shadow: 0 0 0 1px var(--drift-accent);
+}
+/* Decode-status badge: "▶ N" (animated frames) or "still". Diagnostic + honest —
+   tells you at a glance whether an image will actually move. */
+.pv-image-badge {
+  position: absolute;
+  left: 2px;
+  bottom: 2px;
+  padding: 0 3px;
+  border-radius: 3px;
+  font: 700 8.5px/1.5 var(--drift-font);
+  letter-spacing: 0.02em;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+}
+.pv-image-badge.anim {
+  background: var(--drift-accent);
+}
+.pv-image-chip-del {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--drift-accent);
+  color: #fff;
+  border: 1.5px solid var(--drift-bg);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.pv-image-chip:hover .pv-image-chip-del,
+.pv-image-chip.sel .pv-image-chip-del,
+.pv-image-chip-del:focus-visible {
+  opacity: 1;
+}
+.pv-image-caption {
+  margin: 2px 0 0;
+  text-align: center;
+}
+
+/* Follow-deck (revert this slide's pins): a compact, icon-led ghost button, not
+   a full-width bar — it's a small corrective action, weighted like one. */
+.pv-follow-deck {
+  align-self: center;
+  width: auto;
+}
+
+/* The preview is a drop target on the Content tab: an accent veil + outline over
+   the canvas while a file is dragged over it, drawn by ::after so it layers on
+   top of the opaque canvas without nudging layout (outline, not border). The
+   stage resizes instantly with the expand toggle — the canvas can't tween, so
+   animating only the wrapper would tear the two apart mid-transition. */
+.pv-preview-stage.drop-active::after {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border: 2px dashed var(--drift-accent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--drift-accent) 16%, transparent);
+  pointer-events: none;
 }
 
 /* 3×3 anchor picker. Each cell is a mini slide; the dot shows where the logo
@@ -5111,4 +5387,399 @@ html[data-theme='dark'] .pg .pg-seg::before {
 }
 .pv-outline-silent {
   color: var(--drift-warn);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   PRESENTATION LIBRARY — the saved-deck gallery + the reach-it-from-anywhere
+   topbar + the studio's deck-name field. Scoped to .pg so it inherits the
+   studio surfaces/tokens; nothing here leaks to Chat/Settings.
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* ── Topbar: Library link + "Saved" cue ───────────────────────────────────── */
+.pg .pv-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+.pg .pv-lib-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--drift-fg);
+  background: var(--studio-surface-1);
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-full);
+  transition:
+    background var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    transform var(--dur-1) var(--spring);
+}
+.pg .pv-lib-btn:hover {
+  background: color-mix(in srgb, var(--drift-accent) 8%, var(--studio-surface-1));
+  border-color: var(--studio-accent-tint);
+}
+.pg .pv-lib-btn:active {
+  transform: scale(0.97);
+}
+.pg .pv-saved-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--drift-ok, #22a06b) 90%, var(--drift-fg));
+}
+
+/* ── Gallery frame ─────────────────────────────────────────────────────────── */
+.pg .pv-library {
+  padding: var(--space-1) 0 var(--space-4);
+}
+.pg .pv-library-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.pg .pv-library-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--drift-fg);
+}
+.pg .pv-library-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--drift-fg-muted);
+}
+.pg .pv-library-lede {
+  margin: 4px 0 var(--space-4);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--drift-fg-muted);
+}
+
+/* ── Responsive card grid ──────────────────────────────────────────────────── */
+.pg .pv-deck-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: var(--space-3);
+}
+
+/* New-presentation card — leads the grid, dashed so it reads as "add". */
+.pg .pv-deck-new {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 150px;
+  padding: var(--space-4);
+  color: var(--drift-fg-muted);
+  background: color-mix(in srgb, var(--drift-accent) 4%, var(--studio-surface-1));
+  border: 1.5px dashed var(--studio-accent-tint);
+  border-radius: var(--r-3);
+  transition:
+    background var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    transform var(--dur-1) var(--spring);
+}
+.pg .pv-deck-new:hover:not(:disabled) {
+  color: var(--drift-accent);
+  background: color-mix(in srgb, var(--drift-accent) 9%, var(--studio-surface-1));
+  border-color: var(--drift-accent);
+  transform: translateY(-1px);
+}
+.pg .pv-deck-new:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.pg .pv-deck-new-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--drift-accent) 14%, transparent);
+  color: var(--drift-accent);
+}
+.pg .pv-deck-new-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* ── Deck card ─────────────────────────────────────────────────────────────── */
+.pg .pv-deck-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--studio-surface-1);
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-3);
+  overflow: hidden;
+  transition:
+    border-color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out),
+    transform var(--dur-2) var(--spring);
+}
+.pg .pv-deck-card:hover {
+  border-color: var(--studio-accent-tint);
+  box-shadow: var(--elev-2);
+  transform: translateY(-2px);
+}
+.pg .pv-deck-card.current {
+  border-color: var(--drift-accent);
+  box-shadow: var(--studio-ring);
+}
+
+/* Thumbnail — a 16:9 button; the whole tile opens the deck. */
+.pg .pv-deck-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  border: none;
+  border-bottom: 1px solid var(--studio-hairline);
+  background: var(--studio-surface-2);
+  cursor: pointer;
+  overflow: hidden;
+}
+.pg .pv-deck-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pg .pv-deck-thumb-fallback {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  opacity: 0.9;
+}
+.pg .pv-deck-duration {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.62);
+  border-radius: var(--r-full);
+  backdrop-filter: blur(2px);
+}
+.pg .pv-deck-open-badge {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: var(--drift-accent);
+  border-radius: var(--r-full);
+}
+.pg .pv-deck-play {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: color-mix(in srgb, #000 34%, transparent);
+  opacity: 0;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+.pg .pv-deck-play > * {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding-left: 3px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--drift-accent) 92%, #000);
+  box-shadow: var(--elev-2);
+}
+.pg .pv-deck-thumb:hover .pv-deck-play,
+.pg .pv-deck-thumb:focus-visible .pv-deck-play {
+  opacity: 1;
+}
+
+/* Body — name + meta */
+.pg .pv-deck-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px 6px;
+}
+.pg .pv-deck-name {
+  display: block;
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--drift-fg);
+  background: none;
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pg .pv-deck-name:hover {
+  color: var(--drift-accent);
+}
+.pg .pv-deck-rename {
+  width: 100%;
+  padding: 3px 6px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--drift-fg);
+  background: var(--studio-surface-0);
+  border: 1px solid var(--drift-accent);
+  border-radius: var(--r-1);
+  box-shadow: var(--studio-ring);
+}
+.pg .pv-deck-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  color: var(--drift-fg-muted);
+}
+.pg .pv-deck-meta-main {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pg .pv-deck-meta-time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+/* Actions — always present (touch + a11y + tests), quiet until hovered. */
+.pg .pv-deck-actions {
+  display: flex;
+  gap: 2px;
+  padding: 2px 6px 7px;
+  opacity: 0.62;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+.pg .pv-deck-card:hover .pv-deck-actions,
+.pg .pv-deck-card:focus-within .pv-deck-actions {
+  opacity: 1;
+}
+.pg .pv-deck-action {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--drift-fg-muted);
+  background: none;
+  border: none;
+  border-radius: var(--r-1);
+  cursor: pointer;
+  transition:
+    color var(--dur-1) var(--ease-out),
+    background var(--dur-1) var(--ease-out);
+}
+.pg .pv-deck-action:hover:not(:disabled) {
+  color: var(--drift-fg);
+  background: color-mix(in srgb, var(--drift-fg) 8%, transparent);
+}
+.pg .pv-deck-action.danger:hover:not(:disabled) {
+  color: var(--drift-danger, #e5484d);
+  background: color-mix(in srgb, var(--drift-danger, #e5484d) 12%, transparent);
+}
+
+/* Delete confirm — replaces the action row in place. */
+.pg .pv-deck-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 8px;
+  font-size: 11px;
+}
+.pg .pv-deck-confirm-text {
+  flex: 1;
+  color: var(--drift-fg-muted);
+}
+.pg .pv-deck-confirm-yes,
+.pg .pv-deck-confirm-no {
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--r-1);
+  cursor: pointer;
+}
+.pg .pv-deck-confirm-yes {
+  color: #fff;
+  background: var(--drift-danger, #e5484d);
+  border: 1px solid transparent;
+}
+.pg .pv-deck-confirm-no {
+  color: var(--drift-fg);
+  background: var(--studio-surface-2);
+  border: 1px solid var(--studio-hairline);
+}
+
+/* ── Studio deck-name field ────────────────────────────────────────────────── */
+.pg .pv-deck-titlebar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 10px;
+}
+.pg .pv-deck-titlebar-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--drift-fg-muted);
+}
+.pg .pv-deck-title-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--drift-fg);
+  background: var(--studio-surface-1);
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+  transition:
+    border-color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-1) var(--ease-out);
+}
+.pg .pv-deck-title-input:hover {
+  border-color: var(--studio-accent-tint);
+}
+.pg .pv-deck-title-input:focus {
+  outline: none;
+  border-color: var(--drift-accent);
+  box-shadow: var(--studio-ring);
+  background: var(--studio-surface-0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg .pv-deck-card,
+  .pg .pv-deck-new,
+  .pg .pv-lib-btn {
+    transition: none;
+  }
+  .pg .pv-deck-card:hover,
+  .pg .pv-deck-new:hover:not(:disabled) {
+    transform: none;
+  }
 }

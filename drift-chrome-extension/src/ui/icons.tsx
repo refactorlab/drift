@@ -171,6 +171,22 @@ export const CloseIcon = (p: IconProps) => (
     <path d="M6 6l12 12M18 6 6 18" />
   </Icon>
 );
+export const MaximizeIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+  </Icon>
+);
+export const MinimizeIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
+  </Icon>
+);
+export const ResetIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 4v6h6" />
+    <path d="M3.5 10a9 9 0 1 1 1.5 6" />
+  </Icon>
+);
 
 export const PlusIcon = (p: IconProps) => (
   <Icon {...p}>
@@ -181,6 +197,14 @@ export const PlusIcon = (p: IconProps) => (
 export const TrashIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M5 7h14M9.5 7V5.6a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V7M7 7l.8 12a1 1 0 0 0 1 .95h6.4a1 1 0 0 0 1-.95L18 7" />
+  </Icon>
+);
+
+/** Two stacked sheets — "duplicate this deck as a new library entry". */
+export const CopyIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="9" y="9" width="11" height="11" rx="2" />
+    <path d="M5 15V6a2 2 0 0 1 2-2h9" />
   </Icon>
 );
 

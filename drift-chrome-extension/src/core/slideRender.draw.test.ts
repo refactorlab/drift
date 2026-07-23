@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, FPS, type TimedSlide, type RenderAssets } from './slideRender';
-import { SLIDE_LAYOUTS, TRANSITIONS, type SlideLayout } from './presentation';
+import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, FPS, type TimedSlide, type RenderAssets, type DecodedSlideImage } from './slideRender';
+import { SLIDE_LAYOUTS, TRANSITIONS, type SlideLayout, type SlideImage } from './presentation';
 import { DEFAULT_THEME, THEME_PRESETS, applyPreset } from './slideTheme';
 
 // jsdom has no canvas, so the drawing code was the one part of this feature with
@@ -302,5 +302,88 @@ describe('renderFrame — a full deck sweep', () => {
       expectAllFinite(calls);
       expect(depth()).toBe(0);
     }
+  });
+});
+
+describe('renderFrame — user-placed slide images', () => {
+  // A recognisable draw source: tagged with `mark` so a test can pick its own
+  // draw out of the icons the layout also emits.
+  const src = (mark: number) => ({ width: mark, height: mark, mark }) as unknown as CanvasImageSource;
+  const still = (w: number, h: number, mark = w): DecodedSlideImage => ({
+    animated: false,
+    source: src(mark),
+    width: w,
+    height: h,
+  });
+  const marked = (c: Call) => (c.args[0] as { mark?: number } | undefined)?.mark;
+  const placed = (over: Partial<SlideImage> = {}): SlideImage => ({
+    id: 'im1',
+    src: 'data:image/png;base64,AAAA',
+    x: 0.25,
+    y: 0.25,
+    w: 0.5,
+    h: 0.5,
+    aspect: 1,
+    ...over,
+  });
+
+  it('draws a placed image contain-fit inside its box, at finite coords', () => {
+    const { ctx, calls, depth } = fakeContext();
+    renderFrame(ctx, [slide({ images: [placed()] })], 1, assets({ slideImages: new Map([['im1', still(200, 200, 200)]]) }));
+    const ours = calls.filter((c) => c.method === 'drawImage').find((c) => marked(c) === 200);
+    expect(ours).toBeTruthy();
+    // A square image in a 640×360 box contains to 360×360, centred: w === h.
+    expect(ours!.args[3]).toBeCloseTo(360);
+    expect(ours!.args[4]).toBeCloseTo(360);
+    expectAllFinite(calls);
+    expect(depth()).toBe(0);
+  });
+
+  it('lists an image but skips the draw when its bitmap has not decoded yet', () => {
+    const { ctx, calls } = fakeContext();
+    // images present on the slide, but the decode map is empty (still loading).
+    renderFrame(ctx, [slide({ images: [placed()] })], 1, assets({ slideImages: new Map() }));
+    expect(calls.filter((c) => c.method === 'drawImage').find((c) => marked(c) === 200)).toBeUndefined();
+  });
+
+  it('never lets a placed image abort the frame, even with no slideImages map', () => {
+    const { ctx, depth } = fakeContext();
+    expect(() => renderFrame(ctx, [slide({ images: [placed()] })], 1, assets())).not.toThrow();
+    expect(depth()).toBe(0);
+  });
+
+  it('layers multiple images in array order (last drawn on top)', () => {
+    const { ctx, calls } = fakeContext();
+    renderFrame(
+      ctx,
+      [slide({ images: [placed({ id: 'a' }), placed({ id: 'b', x: 0.1, y: 0.1 })] })],
+      1,
+      assets({ slideImages: new Map([['a', still(50, 50, 50)], ['b', still(60, 60, 60)]]) }),
+    );
+    const order = calls.filter((c) => c.method === 'drawImage').map(marked).filter((m) => m === 50 || m === 60);
+    expect(order).toEqual([50, 60]);
+  });
+
+  it('advances an animated GIF frame on the loop clock and wraps', () => {
+    // Two frames, 100ms each → a 200ms loop. Frame 0 for [0,100), frame 1 for
+    // [100,200), then it wraps.
+    const animated: DecodedSlideImage = {
+      animated: true,
+      width: 100,
+      height: 100,
+      totalMs: 200,
+      frames: [
+        { bitmap: src(11), durationMs: 100 },
+        { bitmap: src(22), durationMs: 100 },
+      ],
+    };
+    const drawnMark = (nowMs: number) => {
+      const { ctx, calls } = fakeContext();
+      renderFrame(ctx, [slide({ images: [placed()] })], 1, assets({ slideImages: new Map([['im1', animated]]) }), nowMs);
+      return calls.filter((c) => c.method === 'drawImage').map(marked).find((m) => m === 11 || m === 22);
+    };
+    expect(drawnMark(0)).toBe(11);
+    expect(drawnMark(150)).toBe(22);
+    expect(drawnMark(250)).toBe(11); // 250 % 200 = 50 → back to frame 0
   });
 });

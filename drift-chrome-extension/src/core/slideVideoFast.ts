@@ -43,7 +43,9 @@ import {
   type VideoCodec,
   type AudioCodec,
 } from 'mediabunny';
-import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, FPS, type TimedSlide, type RenderAssets } from './slideRender';
+import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, FPS, type TimedSlide, type RenderAssets, type DecodedSlideImage } from './slideRender';
+import { getColorEffect } from './slideColorFx';
+import type { DeckTheme } from './slideTheme';
 import type { VideoProgress, VideoResult } from './slideVideo';
 
 /** Frames of entrance animation to render at full rate before holding a slide.
@@ -75,42 +77,138 @@ export function animatedFrameCount(staggerFrames: number): number {
 }
 
 /**
+ * Per-slide facts the planner needs beyond `{start, end}`, resolved from the deck
+ * theme + the slide's own overrides by the caller (see `exportDeckVideoFast`).
+ *
+ * Kept as an optional parallel array rather than baked onto the slide so the pure
+ * timeline maths stays testable with plain `{start, end}` objects.
+ */
+export interface SlidePlanHint {
+  /** The slide reveals its elements on NARRATION CUES (revealMode 'narration',
+   *  the renderer's default). When true, each cue in `cues.at` opens its own
+   *  full-rate window — the whole reason this module exists. When false ('instant'
+   *  / 'stagger'), the elements ride the entrance and the cue times are ignored,
+   *  exactly as the renderer ignores them. */
+  narrationCues: boolean;
+  /** The slide's colour wash animates continuously (drift / aurora), so it is
+   *  never static — the entire slide must render at full rate or the export
+   *  freezes the gradient. */
+  fullRate: boolean;
+}
+
+/**
+ * Resolve each slide's plan hints from the deck theme + the slide's own overrides.
+ *
+ * MUST mirror `renderFrame`'s override resolution exactly: the planner has to
+ * predict what the renderer will actually animate, so if these two ever disagree
+ * the export silently freezes (or needlessly renders) frames. Pure and exported
+ * so that agreement is pinned by a test rather than trusted.
+ */
+export function resolveSlideHints(
+  slides: Pick<TimedSlide, 'overrides' | 'images'>[],
+  theme: Pick<DeckTheme, 'revealMode' | 'colorEffectId'>,
+  /** The decoded image map, so the planner can see which slides carry an ANIMATED
+   *  image (a GIF). Omitted → no slide is treated as image-animated, which is the
+   *  correct default for a deck with no placed images. */
+  slideImages?: Map<string, DecodedSlideImage>,
+): SlidePlanHint[] {
+  return slides.map((s) => {
+    const revealMode = s.overrides?.revealMode ?? theme.revealMode ?? 'narration';
+    const effectId = s.overrides?.colorEffectId ?? theme.colorEffectId;
+    // A placed GIF advances a frame on every tick, so the slide is NEVER static —
+    // it has to render at full rate or the export freezes the GIF on one frame
+    // (the exact twin of the animated colour-wash case above). This is why the
+    // planner needs the decoded map, not just the slide's own fields.
+    const animatedImage = !!s.images?.some((im) => slideImages?.get(im.id)?.animated);
+    return {
+      narrationCues: revealMode === 'narration',
+      fullRate: getColorEffect(effectId).animate || animatedImage,
+    };
+  });
+}
+
+/**
  * The exact frame timeline for a deck: `[timestamp, duration]` pairs in seconds.
  *
- * Each slide gets full-rate frames while it animates and a single held frame for
- * its static remainder. The result tiles [0, deckEnd) with no gaps or overlaps —
- * which is what makes the MP4's sample table valid.
+ * A slide is only ANIMATED in bursts: its entrance spring, and — because the deck
+ * follows the voice — each moment a narration-cued element (a bullet, a card, the
+ * rule) springs into place. Those bursts are rendered at the full 30fps; the
+ * STATIC gaps between them collapse to a single held frame each. The result tiles
+ * [0, deckEnd) with no gaps or overlaps, which is what makes the MP4's sample
+ * table valid, and is byte-identical to a full-rate render because a held frame is
+ * exactly what the skipped frames would have drawn.
+ *
+ * THE BUG THIS FIXES: the earlier version rendered only ONE burst — the entrance,
+ * ~2.5s — then held a single frame for the entire remainder. That predates the
+ * narration-cue reveal, which lands most bullets many seconds later, so every
+ * bullet after the entrance was frozen out of the export while the live preview
+ * (which draws every real frame) showed them. A cue past the held frame simply
+ * never appeared. Now every cue gets its own window.
  *
  * Pure, so the frame-count maths is unit-tested rather than inferred from a
- * finished file.
+ * finished file. `hints` is optional; without it a slide is treated as
+ * narration-cued (the renderer's default) and non-animated.
  */
 export function planFrames(
-  slides: Pick<TimedSlide, 'start' | 'end'>[],
+  slides: Pick<TimedSlide, 'start' | 'end' | 'cues'>[],
   staggerFrames: number,
   smooth = false,
+  hints?: readonly SlidePlanHint[],
 ): [number, number][] {
   const plan: [number, number][] = [];
   const step = 1 / FPS;
-  const animFrames = smooth ? Infinity : animatedFrameCount(staggerFrames);
+  const entranceFrames = animatedFrameCount(staggerFrames);
 
-  for (const slide of slides) {
+  slides.forEach((slide, si) => {
     const span = slide.end - slide.start;
-    if (span <= 0) continue;
+    if (span <= 0) return;
     const totalFrames = Math.max(1, Math.round(span * FPS));
-    const animated = Math.min(totalFrames, animFrames);
+    const hint = hints?.[si];
+    const fullRate = smooth || hint?.fullRate === true;
 
-    for (let f = 0; f < animated; f++) {
-      const t = slide.start + f * step;
-      // The last animated frame stretches to the slide's end when nothing is held.
-      const isLast = f === totalFrames - 1;
-      plan.push([t, isLast ? Math.max(step, slide.end - t) : step]);
+    // Full-rate windows in slide-LOCAL frame indices, [lo, hi).
+    const windows: [number, number][] = fullRate
+      ? [[0, totalFrames]]
+      : [[0, Math.min(entranceFrames, totalFrames)]];
+
+    // Each narration cue opens a window from the moment its element is spoken to
+    // when its entrance spring has settled. hint absent → assume narration, the
+    // renderer's default, so a deck built without hints still exports correctly.
+    if (!fullRate && (hint ? hint.narrationCues : true) && slide.cues) {
+      for (const at of Object.values(slide.cues.at)) {
+        const f = Math.round((at - slide.start) * FPS);
+        if (f >= totalFrames) continue; // element cued after the slide is gone
+        windows.push([Math.max(0, f), Math.min(totalFrames, f + SPRING_SETTLE_FRAMES)]);
+      }
     }
-    // One held frame covering the static remainder.
-    if (animated < totalFrames) {
-      const t = slide.start + animated * step;
-      plan.push([t, Math.max(step, slide.end - t)]);
+
+    // Merge overlapping / touching windows into disjoint runs, left to right.
+    windows.sort((a, b) => a[0] - b[0]);
+    const runs: [number, number][] = [];
+    for (const [lo, hi] of windows) {
+      const prev = runs[runs.length - 1];
+      if (prev && lo <= prev[1]) prev[1] = Math.max(prev[1], hi);
+      else runs.push([lo, hi]);
     }
-  }
+
+    // A frame occupying local indices [from, to): 1/FPS while animating, longer
+    // when it holds a gap. The frame that reaches the slide's end takes the exact
+    // remaining time so rounding never opens a seam between slides.
+    const emit = (from: number, to: number) => {
+      const t = slide.start + from * step;
+      const end = to >= totalFrames ? slide.end : slide.start + to * step;
+      plan.push([t, Math.max(step, end - t)]);
+    };
+
+    let f = 0;
+    for (const [lo, hi] of runs) {
+      if (lo > f) emit(f, lo); // ONE held frame across the static gap
+      for (let k = Math.max(lo, f); k < hi; k++) emit(k, k + 1); // full-rate burst
+      f = Math.max(f, hi);
+    }
+    if (f < totalFrames) emit(f, totalFrames); // held tail
+  });
+
   return plan;
 }
 
@@ -216,7 +314,10 @@ export async function exportDeckVideoFast(opts: FastExportOptions): Promise<Vide
   const audioSource = audioCodec ? new AudioBufferSource({ codec: audioCodec, bitrate: QUALITY_MEDIUM }) : null;
   if (audioSource) output.addAudioTrack(audioSource);
 
-  const plan = planFrames(slides, assets.theme.staggerFrames, opts.smooth);
+  // Resolve, per slide, what the renderer will actually do so the plan renders a
+  // full-rate frame wherever something moves (see resolveSlideHints).
+  const hints = resolveSlideHints(slides, assets.theme, assets.slideImages);
+  const plan = planFrames(slides, assets.theme.staggerFrames, opts.smooth, hints);
   const total = slides[slides.length - 1].end;
 
   try {

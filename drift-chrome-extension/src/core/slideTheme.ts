@@ -113,6 +113,14 @@ export interface DeckTheme {
   styleId?: string;
   background: string;
   accent: string;
+  /** Optional SECONDARY and TERTIARY accents. Absent means the palette has a
+   *  single accent — the original behaviour, and what keeps pre-existing decks
+   *  rendering identically. When set, they blend into the colour wash (see
+   *  slideColorFx.washStops), so the "third/fourth/fifth" swatch colours the
+   *  background gradient rather than any one element. `accent3` is only
+   *  meaningful alongside `accent2` (the UI adds them in order). */
+  accent2?: string;
+  accent3?: string;
   foreground: string;
   fontStack: string;
   /** Default entry animation; a slide may override it. `'auto'` hands the choice
@@ -204,6 +212,11 @@ export function applyVisualStyle(theme: DeckTheme, style: VisualStyle): DeckThem
     styleId: style.id,
     background: style.background,
     accent: style.accent,
+    // A style defines a single accent, so adopting one starts from a clean
+    // one-accent palette — leaving the previous style's extra accents would mix
+    // two unrelated colour schemes.
+    accent2: undefined,
+    accent3: undefined,
     foreground: style.foreground,
     fontStack: style.fontDisplay,
     transition: style.transition,
@@ -227,6 +240,10 @@ export function matchesVisualStyle(theme: DeckTheme, style: VisualStyle): boolea
   return (
     theme.background === style.background &&
     theme.accent === style.accent &&
+    // Extra accents are the user's addition, never part of a style — any set
+    // means the palette has been customised away from the plain style.
+    theme.accent2 === undefined &&
+    theme.accent3 === undefined &&
     theme.foreground === style.foreground &&
     theme.fontStack === style.fontDisplay
   );
@@ -241,6 +258,9 @@ export function applyPreset(theme: DeckTheme, presetId: string): DeckTheme {
     presetId: preset.id,
     background: preset.background,
     accent: preset.accent,
+    // A preset is a complete palette; reset extra accents so it starts clean.
+    accent2: undefined,
+    accent3: undefined,
     foreground: preset.foreground,
   };
 }
@@ -259,6 +279,10 @@ export type ResolvableSlide = Pick<Slide, 'layout' | 'overrides'> &
 export interface ResolvedStyle {
   background: string;
   accent: string;
+  /** Resolved extra accents (override → deck). Undefined = the palette has no
+   *  such accent, so the wash uses fewer colours on this slide. */
+  accent2?: string;
+  accent3?: string;
   foreground: string;
   layout: SlideLayout;
   transition: TransitionType;
@@ -281,6 +305,8 @@ export function resolveSlideStyle(slide: ResolvableSlide, theme: DeckTheme): Res
   return {
     background: o.background ?? theme.background,
     accent: o.accent ?? theme.accent,
+    accent2: o.accent2 ?? theme.accent2,
+    accent3: o.accent3 ?? theme.accent3,
     foreground: o.foreground ?? theme.foreground,
     layout,
     transition:
