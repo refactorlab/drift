@@ -355,4 +355,55 @@ describe('PresentationTool — Pause/Resume during a build', () => {
     // Cancel is always available alongside Pause.
     expect(screen.getByRole('button', { name: /^Cancel$/ })).toBeTruthy();
   });
+
+  // ── Icons ────────────────────────────────────────────────────────────────
+  // The reported problem, in the user's words: "you have to write keywords for
+  // it to autopopulate… keywords that don't even work half the time hoping
+  // they'll populate correctly… I gave up on using it." Two things had to
+  // change: you pick artwork instead of describing it, and the pick lands on the
+  // slide WITHOUT regenerating the deck.
+  describe('picking an icon', () => {
+    it('offers the icon set per slot, not a box to type keywords into', async () => {
+      await buildDeck();
+      fireEvent.click(screen.getByRole('tab', { name: 'Slide' }));
+
+      // The slide has iconKeywords: ['shield'] and two bullets.
+      expect(screen.getByRole('button', { name: /Lead icon: shield/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Point 1: shield/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Point 2: shield/ })).toBeTruthy();
+      // …and the field that made this a guessing game is gone.
+      expect(screen.queryByText('Icon keywords')).toBeNull();
+    });
+
+    it('applies a picked icon to the slide with NO rebuild', async () => {
+      const { buildPresentation } = await import('../../core/buildPresentation');
+      const built = buildPresentation as unknown as { mock: { calls: unknown[][] } };
+      await buildDeck();
+      const buildsAfterFirst = built.mock.calls.length;
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Slide' }));
+      fireEvent.click(screen.getByRole('button', { name: /Lead icon: shield/ }));
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search icons' }), { target: { value: 'rocket' } });
+      fireEvent.click(screen.getByRole('button', { name: 'rocket' }));
+
+      // The slot now holds the picked icon…
+      expect(screen.getByRole('button', { name: /Lead icon: rocket/ })).toBeTruthy();
+      // …and the deck was never regenerated to get there. That is the fix.
+      expect(built.mock.calls.length).toBe(buildsAfterFirst);
+    });
+
+    it('leaves the points that were only borrowing the lead exactly as they were', async () => {
+      await buildDeck();
+      fireEvent.click(screen.getByRole('tab', { name: 'Slide' }));
+      fireEvent.click(screen.getByRole('button', { name: /Point 2: shield/ }));
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search icons' }), { target: { value: 'clock' } });
+      fireEvent.click(screen.getByRole('button', { name: 'clock' }));
+
+      // Point 2 changed; point 1 still draws what it drew before (the lead),
+      // rather than being blanked by the array being padded with empties.
+      expect(screen.getByRole('button', { name: /Point 2: clock/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Point 1: shield/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Lead icon: shield/ })).toBeTruthy();
+    });
+  });
 });

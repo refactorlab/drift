@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { DesignStudio } from './DesignStudio';
 import { DEFAULT_THEME } from '../../core/slideTheme';
+import { specFromPreset } from '../../core/slideCustomLayout';
 import type { TimedSlide } from '../../core/slideRender';
 
 // The modal's job is SCOPE ROUTING: the same control writes to the deck theme
@@ -128,6 +129,61 @@ describe('DesignStudio', () => {
     const [theme, overrides] = onApply.mock.calls[0];
     expect(overrides.layout).toBe('process-flow');
     expect(theme.layoutMode).toBe(DEFAULT_THEME.layoutMode); // deck untouched
+  });
+
+  // ── The custom arrangement ────────────────────────────────────────────────
+  // The fifteenth card in the Layout tab opens the builder, and the builder writes
+  // to whichever scope is active — the same routing every other control here obeys.
+  // Seeding matters as much as routing: choosing Custom must start from the
+  // arrangement the slide is ALREADY showing, or the card would read as a reset.
+
+  it('pins a CUSTOM arrangement to the slide, seeded from the layout it was showing', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToLayouts();
+    fireEvent.click(screen.getByRole('button', { name: /Custom…/ }));
+    apply();
+
+    const [theme, overrides] = onApply.mock.calls[0];
+    expect(overrides.layout).toBe('custom');
+    // Seeded from feature-grid (what this slide renders with), not from a blank slate.
+    expect(overrides.customLayout).toEqual(specFromPreset('feature-grid'));
+    expect(theme.layoutMode).toBe(DEFAULT_THEME.layoutMode);
+  });
+
+  it('writes a custom arrangement to the DECK at deck scope', () => {
+    const { onApply } = mount();
+    toDeck();
+    goToLayouts();
+    fireEvent.click(screen.getByRole('button', { name: /Custom…/ }));
+    apply();
+
+    const [theme, overrides] = onApply.mock.calls[0];
+    expect(theme.layoutMode).toBe('custom');
+    expect(theme.customLayout).toBeTruthy();
+    expect(overrides.layout).toBeUndefined();
+  });
+
+  it('opens the builder on Custom, and its controls edit the pinned spec', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToLayouts();
+    fireEvent.click(screen.getByRole('button', { name: /Custom…/ }));
+    // The builder is now on screen…
+    expect(screen.getByText('Start from')).toBeTruthy();
+    // …and a control writes through to the override.
+    fireEvent.click(screen.getByRole('radio', { name: 'Rail' }));
+    apply();
+
+    const [, overrides] = onApply.mock.calls[0];
+    expect(overrides.layout).toBe('custom');
+    expect(overrides.customLayout.points.connector).toBe('rail');
+  });
+
+  it('does not show the builder until Custom is chosen', () => {
+    mount();
+    goToLayouts();
+    expect(screen.queryByText('Start from')).toBeNull();
   });
 
   it('CLEARS an override rather than copying the deck value', () => {
@@ -696,5 +752,223 @@ describe('DesignStudio — slide images', () => {
     const expand = screen.getByRole('button', { name: /Expand preview/i });
     fireEvent.click(expand);
     expect(screen.getByRole('button', { name: /Collapse preview/i })).toBeTruthy();
+  });
+});
+
+// ── The third text tier, and the control over the locked scale ───────────────
+//
+// Two fields could not express three levels, so the same `headline` came out bold
+// and underlined on one layout and small and grey on another — the treatment
+// belonged to the LAYOUT rather than to the writing. The Content tab now offers all
+// three tiers, and the Type tab offers the one dial that used to be fourteen
+// separate hard-coded title sizes.
+
+const goToType = () => fireEvent.click(screen.getByRole('tab', { name: /^Type$/i }));
+
+describe('the three text tiers', () => {
+  afterEach(() => cleanup());
+
+  it('offers a Subhead field beside the Title and the Headline', () => {
+    mount();
+    for (const label of [/^Title$/, /^Headline$/, /^Subhead$/]) {
+      expect(screen.getByText(label), `no ${label} field`).toBeTruthy();
+    }
+  });
+
+  it('carries an edited subhead through Apply as content, not as an override', () => {
+    const { onApply } = mount();
+    const field = screen.getByText(/^Subhead$/).parentElement!.querySelector('textarea')!;
+    fireEvent.change(field, { target: { value: 'Applies on every shift.' } });
+    apply();
+    const [, overrides, content] = onApply.mock.calls.at(-1)!;
+    expect(content.subhead).toBe('Applies on every shift.');
+    // Words are the slide's own text, never a style pin — a subhead must not make
+    // the slide stop following the deck theme.
+    expect(overrides.typeSizing).toBeUndefined();
+  });
+
+  it('does not report a subhead-less slide as edited on open', () => {
+    // The draft seeds `subhead: ''` while the stored slide has none at all. If the
+    // dirty check compared those two directly, every deck authored before the third
+    // tier existed would open with Apply already lit.
+    mount();
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('the Type tab', () => {
+  afterEach(() => cleanup());
+
+  it('writes a size preset to the DECK theme at deck scope', () => {
+    const { onApply } = mount();
+    toDeck();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /^XL$/ }));
+    apply();
+    const [theme, overrides] = onApply.mock.calls.at(-1)!;
+    expect(theme.typeSizing?.scale).toBeGreaterThan(1);
+    expect(overrides.typeSizing).toBeUndefined(); // slide untouched
+  });
+
+  it('pins ONE slide at slide scope, leaving the deck alone', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /^XS$/ }));
+    apply();
+    const [theme, overrides] = onApply.mock.calls.at(-1)!;
+    expect(overrides.typeSizing?.scale).toBeLessThan(1);
+    expect(theme.typeSizing).toBeUndefined();
+  });
+
+  it('"Follow deck" CLEARS the pin rather than copying the deck value', () => {
+    // Copying would silently un-link the slide from later theme changes, which is
+    // the whole reason overrides are undefined-means-inherit.
+    const pinned = { ...slide, overrides: { typeSizing: { scale: 0.82 } } };
+    const { onApply } = mount({ slide: pinned });
+    goToType();
+    // Three groups on this tab offer a "Follow deck" chip (size, ink, and the reset
+    // at the foot); the first belongs to the OVERALL SIZE group this test pins.
+    fireEvent.click(screen.getAllByRole('button', { name: /Follow deck/i })[0]);
+    apply();
+    const [, overrides] = onApply.mock.calls.at(-1)!;
+    expect(overrides.typeSizing).toBeUndefined();
+  });
+
+  it('shows the px each tier will actually render at', () => {
+    mount();
+    goToType();
+    // The readout comes from the same tierScale() the renderer calls, so these are
+    // the pixels the canvas uses — not a label that can drift from them.
+    expect(screen.getByText(/Title · 44px/)).toBeTruthy();
+    expect(screen.getByText(/Headline · 27px/)).toBeTruthy();
+    expect(screen.getByText(/Subhead · 19px/)).toBeTruthy();
+    expect(screen.getByText(/Bullets · 17px/)).toBeTruthy();
+  });
+
+  it('moves the readout when a tier is trimmed, and only that tier', () => {
+    mount();
+    goToType();
+    fireEvent.change(screen.getByRole('slider', { name: /Title size/i }), { target: { value: '1.3' } });
+    expect(screen.queryByText(/Title · 44px/)).toBeNull();
+    expect(screen.getByText(/Headline · 27px/)).toBeTruthy(); // untouched
+  });
+
+  it('routes the title ink through the theme, so every layout agrees on it', () => {
+    const { onApply } = mount();
+    toDeck();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /^Accent$/ }));
+    apply();
+    expect(onApply.mock.calls.at(-1)![0].titleInk).toBe('accent');
+  });
+
+  it('offers a reset back to the locked scale once something is off it', () => {
+    mount();
+    toDeck();
+    goToType();
+    // Absent while the deck is already on the locked scale — a reset button with
+    // nothing to reset is a control that teaches you it does nothing.
+    expect(screen.queryByRole('button', { name: /locked scale/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^XL$/ }));
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: /locked scale/i }));
+    // APPLY GOES BACK TO DISABLED, and that is the load-bearing assertion: it can
+    // only happen if the reset CLEARED the sizing rather than storing a row of
+    // 1.00× multipliers. "The locked scale" is the absence of a departure from it,
+    // and an all-ones object would leave the deck permanently dirty — and the
+    // "customised" badge permanently lit — while rendering identically.
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: /locked scale/i })).toBeNull();
+  });
+});
+
+// ── The two dials this round added ──────────────────────────────────────────
+//
+// Both are per-slide AND deck-wide, because both are judgements about one slide's
+// copy as often as about the whole deck. These assert the UI leg of that: the
+// control writes to the right scope, "follow the layout" is reachable again (a
+// one-way door would be a trap), and a pin lights the Apply button — which is how
+// the user knows the work will survive the modal.
+
+describe('the Type tab — text alignment per tier', () => {
+  it('pins ONE tier on THIS slide, leaving the others to the layout', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /Title aligned Centre/i }));
+    apply();
+    expect(onApply.mock.calls.at(-1)![1].tierAlign).toEqual({ title: 'center' });
+  });
+
+  it('offers all FOUR tiers, points included', () => {
+    mount();
+    toSlideScope();
+    goToType();
+    for (const tier of ['Title', 'Headline', 'Subhead', 'Bullets']) {
+      expect(screen.getByRole('button', { name: new RegExp(`${tier} aligned Centre`, 'i') }), tier).toBeTruthy();
+    }
+  });
+
+  it('pins the POINTS tier, which is the one that also moves its markers', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /Bullets aligned Right/i }));
+    apply();
+    expect(onApply.mock.calls.at(-1)![1].tierAlign).toEqual({ body: 'right' });
+  });
+
+  it('writes to the DECK at deck scope', () => {
+    const { onApply } = mount();
+    toDeck();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /Headline aligned Right/i }));
+    apply();
+    expect(onApply.mock.calls.at(-1)![0].tierAlign).toEqual({ headline: 'right' });
+  });
+
+  it('lets a tier go back to following the layout — the door opens both ways', () => {
+    mount();
+    toSlideScope();
+    goToType();
+    fireEvent.click(screen.getByRole('button', { name: /Subhead aligned Centre/i }));
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /^Follow layout$/ })[2]);
+    // APPLY GOES BACK TO DISABLED, and that is the load-bearing assertion: it can only
+    // happen if clearing the last pinned tier cleared the whole RECORD rather than
+    // leaving `{ subhead: undefined }` behind. An empty-but-present object renders
+    // identically and would keep the slide badged as customised forever — the same
+    // trap the locked-scale reset above exists to avoid.
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('the Type tab — space between points', () => {
+  it('pins the point spacing on THIS slide', () => {
+    const { onApply } = mount();
+    toSlideScope();
+    goToType();
+    fireEvent.change(screen.getByLabelText('Space between points'), { target: { value: '2' } });
+    apply();
+    expect(onApply.mock.calls.at(-1)![1].typeSizing.pointGap).toBe(2);
+  });
+
+  it('pins it deck-wide at deck scope, and the reset clears it', () => {
+    const { onApply } = mount();
+    toDeck();
+    goToType();
+    fireEvent.change(screen.getByLabelText('Space between points'), { target: { value: '0.5' } });
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(false);
+    apply();
+    expect(onApply.mock.calls.at(-1)![0].typeSizing.pointGap).toBe(0.5);
+
+    // …and the reset puts the deck back on the canonical rhythm, which — the same
+    // argument as the locked scale — means CLEARING the sizing, not storing a 1.00×.
+    fireEvent.change(screen.getByLabelText('Space between points'), { target: { value: '1.75' } });
+    fireEvent.click(screen.getByRole('button', { name: /locked scale/i }));
+    expect((applyBtn() as HTMLButtonElement).disabled).toBe(true);
   });
 });

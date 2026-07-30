@@ -49,6 +49,8 @@ import {
 import { exportDeckVideo, type VideoProgress } from '../../core/slideVideo';
 import { exportDeckVideoFast, canExportFast } from '../../core/slideVideoFast';
 import { STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide } from '../../core/slideRender';
+import { normalizeKeyword, sharedIconLibrary } from '../../core/slideIcons';
+import { usedIcons } from '../../core/slideIconSlots';
 import { DEFAULT_THEME, applyVisualStyle, type DeckTheme } from '../../core/slideTheme';
 import { formatTimecode } from '../../core/slideTiming';
 import { buildSlideCues } from '../../core/slideChoreography';
@@ -62,10 +64,14 @@ import { DeckStage } from './DeckStage';
 import { SlideEditor } from './SlideEditor';
 import { DesignStudio } from './DesignStudio';
 import { NarrationEditor } from './NarrationEditor';
+import { IllustratorExportPanel } from './IllustratorExportPanel';
 import { DocumentOutline } from './DocumentOutline';
 import { useRenderAssets } from './useRenderAssets';
 import { refineSlide } from '../../core/presentation';
 import { applyNarrationEdits, type NarrationEdit } from '../../core/narrationEdit';
+import { rebuildPresentation } from '../../core/rebuildPresentation';
+import { planRebuild, describePlan, type RebuildPolicy, type RebuildPlan } from '../../core/rebuildPlan';
+import { resolveVisualStyle } from '../../core/slideRender';
 import { Segmented, Tabs, tabPanelId, ProgressBar, Toggle } from '../../ui/controls';
 import {
   DownloadIcon,
@@ -104,6 +110,7 @@ import {
   createDeck,
   saveDeckMeta,
   saveDeckAudio,
+  saveDeckRebuild,
   renameDeck,
   deleteDeck,
   duplicateDeck,
@@ -111,6 +118,10 @@ import {
   onIndexChange,
   newDeckId,
   defaultDeckTitle,
+  saveDeckDraft,
+  deleteDeckDraft,
+  getDraftIds,
+  saveDeckThumbnail,
   type DeckIndexEntry,
 } from '../../state/presentationStore';
 import { buildToPayload, hydrateDeck } from '../../state/presentationSerialize';
@@ -130,6 +141,35 @@ const SPLIT_OPTIONS = [
   { id: 'char', label: 'Fast · chars', hint: 'Character budget — quickest to synthesise' },
   { id: 'token', label: 'Precise · tokens', hint: 'BPE-token budget (tiktoken) — tighter fit to the model window' },
   { id: 'sentence', label: 'Smart · sentences', hint: 'Sentence boundaries — slides change on a natural pause' },
+] as const;
+
+/**
+ * How much of a finished deck a REBUILD may re-author.
+ *
+ * This control exists because the honest default flipped. "Rebuild" used to mean
+ * "throw the deck away and make another one", which is the right thing to do
+ * exactly once — the first time. Every rebuild after that is applying an EDIT to
+ * a deck whose layouts, points and pictograms the user has already accepted, and
+ * re-deriving all of it to change one line of script is work nobody asked for and
+ * a result nobody wanted. So the default now keeps what matched and only re-voices
+ * what moved; the other two scopes are there for when re-authoring IS the intent.
+ */
+const REBUILD_SCOPES = [
+  {
+    id: 'changes',
+    label: 'Only my changes',
+    hint: 'Keeps every slide that still matches — layout, points, icons, images — and re-records just the narration you edited',
+  },
+  {
+    id: 'redraw',
+    label: 'Redraw edited slides',
+    hint: 'Also lets the writer re-do the slides whose text changed. Slides you edited by hand are still kept',
+  },
+  {
+    id: 'full',
+    label: 'Everything',
+    hint: 'Builds the whole deck from scratch: every layout, point and icon re-chosen, all narration re-recorded',
+  },
 ] as const;
 
 const STUDIO_TABS = [
@@ -226,6 +266,14 @@ export function PresentationTool() {
   // restores the faster multi-sentence batching (see ttsBatch.sentencePauseMs). Persisted.
   const [sentencePauseMs, setSentencePauseMs] = useState(DEFAULT_SENTENCE_PAUSE_MS);
 
+  // How much of an existing deck a rebuild may re-author (see REBUILD_SCOPES).
+  // Persisted, because it is a working preference rather than a per-build choice:
+  // someone who wants their approved slides left alone wants that every time.
+  const [rebuildScope, setRebuildScope] = useState<RebuildPolicy>('changes');
+  /** What the last rebuild actually did — shown once, under the button, so the
+   *  claim ("11 kept · 1 re-voiced") is verifiable rather than implied. */
+  const [lastRebuild, setLastRebuild] = useState<RebuildPlan | null>(null);
+
   // ── Build state ──────────────────────────────────────────────────────
   const [status, setStatus] = useState<Status>('idle');
   const [prog, setProg] = useState<BuildProgress | null>(null);
@@ -271,6 +319,21 @@ export function PresentationTool() {
     mode: 'sentence',
     sentencePauseMs: DEFAULT_SENTENCE_PAUSE_MS,
   });
+  /**
+   * The builder inputs the CURRENT deck was produced with — the two that decide
+   * whether an incremental rebuild is even meaningful:
+   *
+   *   • `granularity` sets the sectioner's budget, and the rebuild diffs SECTIONS.
+   *     Change it and the two documents are cut differently, so almost nothing
+   *     matches and "keep what matched" quietly becomes "rebuild everything" —
+   *     better to say so and take the full path deliberately.
+   *   • `voice` is the identity of the recording. A new voice means every section
+   *     must be re-recorded, whatever the text diff says (see `renarrate`).
+   *
+   * Set on every build, rebuild and restore, so it always describes the deck in
+   * front of the user rather than the last one this component built.
+   */
+  const builtInputsRef = useRef<{ granularity: string; voice: string }>({ granularity: 'balanced', voice: DEFAULT_VOICE });
 
   // ── Overheating guard ────────────────────────────────────────────────
   // Pause + a periodic cooldown so a long build doesn't cook the laptop. The
@@ -318,10 +381,16 @@ export function PresentationTool() {
   const [audioUrl, setAudioUrl] = useState<string>('');
 
   // ── Library / persistence ──────────────────────────────────────────────────
-  // The whole point of this feature: a built deck is saved to a library the
-  // moment it exists and on every edit, so switching the inner tab (which
-  // UNMOUNTS this panel) or closing the side panel never loses it — and any past
-  // deck can be reopened, replayed and re-edited. See state/presentationStore.
+  // A built deck is saved to a library the moment it exists, so switching the
+  // inner tab (which UNMOUNTS this panel) or closing the side panel never loses
+  // it — and any past deck can be reopened, replayed and re-edited.
+  //
+  // EDITS, THOUGH, ARE STAGED, NOT COMMITTED. Auto-committing every keystroke
+  // meant you couldn't open a deck to TRY something — nudge a colour, retime a
+  // slide — without silently rewriting the saved version. So an edit is written
+  // to a separate `draft` record (crash-safe within ~700ms, survives unmount) and
+  // the saved deck + its gallery card only move when the user presses Save.
+  // Discard deletes the draft and reloads the committed deck. See DeckDraft.
   const [savedDecks, setSavedDecks] = useState<DeckIndexEntry[]>([]);
   /** The library entry this studio is currently editing (null = unsaved/fresh). */
   const [deckId, setDeckId] = useState<string | null>(null);
@@ -335,16 +404,31 @@ export function PresentationTool() {
   const [restoring, setRestoring] = useState(true);
   /** Bumped to start playback from the top (a "Play" click in the library). */
   const [autoplayNonce, setAutoplayNonce] = useState(0);
-  /** Signature of what auto-save-meta last persisted (title+slides+theme), so an
-   *  idle re-render or the restore itself never triggers a redundant write. */
-  const savedSigRef = useRef<string>('');
+  /** True when the studio holds edits that aren't in the saved deck. Drives the
+   *  save bar, the Save/Discard controls and the gallery's "unsaved" badge. */
+  const [dirty, setDirty] = useState(false);
+  /** Mid-Save, so the button can't be double-fired and reads as working. */
+  const [saving, setSaving] = useState(false);
+  /** When the open deck was last committed. Shown on hover rather than in the
+   *  bar — in a side panel this row has no room for a clock, and the state
+   *  (saved / not saved) is the part that has to be readable at a glance. */
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  /** Ids of OTHER decks holding staged edits, so the gallery can badge them. */
+  const [draftIds, setDraftIds] = useState<Set<string>>(new Set());
+  /** Signature of what is COMMITTED for the open deck (title+slides+theme). The
+   *  dirty flag is `current !== this`, so undoing an edit by hand goes clean
+   *  again rather than leaving a permanent "unsaved" nag. */
+  const committedSigRef = useRef<string>('');
+  /** Signature the draft record already holds, so an idle re-render or the
+   *  restore itself never rewrites an identical draft. */
+  const draftSigRef = useRef<string>('');
   /** The deck id a non-null thumbnail was last captured for — lets the first
    *  post-build save fill the thumbnail in once the icons have rasterised. */
   const thumbDeckRef = useRef<string | null>(null);
-  /** Always points at the latest `persistDeckMeta` closure, so the unmount
-   *  handler (whose effect has `[]` deps and would otherwise capture stale state)
-   *  can flush the final edit. This is what makes "edit, then switch tab within
-   *  the debounce window" not lose the last change. */
+  /** Always points at the latest `persistDraft` closure, so the unmount handler
+   *  (whose effect has `[]` deps and would otherwise capture stale state) can
+   *  flush the final edit. This is what makes "edit, then switch tab within the
+   *  debounce window" not lose the change — it lands in the draft, unsaved. */
   const persistRef = useRef<() => Promise<void>>(async () => {});
 
   // Every placed image across the deck, flattened to just (id, src) so decoding
@@ -355,9 +439,18 @@ export function PresentationTool() {
     () => slides.flatMap((s) => (s.images ?? []).map((im) => ({ id: im.id, src: im.src }))),
     [slides],
   );
-  const assets = useRenderAssets(build?.icons ?? NO_ICONS, theme, slideImageRefs);
+  // Per-slide brand marks, same idea: only the data URIs, so the decode is keyed on
+  // the picture rather than on the slide object a colour edit reallocates.
+  const slideLogoUris = useMemo(
+    () => slides.map((s) => s.overrides?.logoImage).filter((u): u is string => !!u),
+    [slides],
+  );
+  const assets = useRenderAssets(build?.icons ?? NO_ICONS, theme, slideImageRefs, slideLogoUris);
   const busy = status === 'building' || status === 'model';
-  const exporting = videoProg !== null;
+  // The vector export runs on its own clock, but it locks the studio tabs for the
+  // same reason the video export does: switching panels mid-run unmounts the work.
+  const [vectorExporting, setVectorExporting] = useState(false);
+  const exporting = videoProg !== null || vectorExporting;
 
   useEffect(() => {
     void getSettings().then((s) => {
@@ -365,6 +458,7 @@ export function PresentationTool() {
       if (typeof s.deckCooldownEvery === 'number') setCooldownEvery(Math.max(0, s.deckCooldownEvery));
       if (typeof s.deckCooldownSeconds === 'number') setCooldownSeconds(Math.max(0, s.deckCooldownSeconds));
       if (typeof s.deckSentencePauseMs === 'number') setSentencePauseMs(clampSentencePauseMs(s.deckSentencePauseMs));
+      if (s.deckRebuildScope) setRebuildScope(s.deckRebuildScope);
     });
     void isBrainAvailable().then((ok) => {
       setBrainReady(ok);
@@ -389,10 +483,32 @@ export function PresentationTool() {
 
   // ── Library / persistence helpers ──────────────────────────────────────────
 
-  /** Structural signature of what auto-save-meta persists. Computed only inside
-   *  the debounce (never per render), so stringifying the whole deck is fine. */
+  /** Structural signature of what a save persists. Computed only inside the
+   *  debounce (never per render), so stringifying the whole deck is fine. */
   function deckSignature(s: TimedSlide[], th: DeckTheme, title: string): string {
     return JSON.stringify({ title, th, s });
+  }
+
+  /** Same signature with a different title — lets a gallery rename move a
+   *  baseline without claiming anything about the slides or theme. */
+  function withSigTitle(sig: string, title: string): string {
+    if (!sig) return sig;
+    try {
+      return JSON.stringify({ ...(JSON.parse(sig) as object), title });
+    } catch {
+      return sig;
+    }
+  }
+
+  /** Mark the current state as the committed one: clean, nothing staged. Used
+   *  after a build, a Save, a re-voice and a Discard — every path that makes
+   *  "what's on screen" and "what's on disk" agree. */
+  function markCommitted(s: TimedSlide[], th: DeckTheme, title: string, at = Date.now()) {
+    const sig = deckSignature(s, th, title);
+    committedSigRef.current = sig;
+    draftSigRef.current = sig;
+    setDirty(false);
+    setSavedAt(at);
   }
 
   /** Reset the studio to an empty builder, releasing the current audio URL. The
@@ -414,14 +530,18 @@ export function PresentationTool() {
     setDeckId(null);
     setDeckTitle('');
     setSetupOpen(true);
-    savedSigRef.current = '';
+    committedSigRef.current = '';
+    draftSigRef.current = '';
     thumbDeckRef.current = null;
+    setDirty(false);
+    setSavedAt(null);
   }
 
-  /** "New presentation": save any pending edit to the current deck, then clear
-   *  the studio and drop into the builder. The old deck stays in the library. */
+  /** "New presentation": stage any pending edit to the current deck (so it isn't
+   *  lost — but isn't committed either), then clear the studio and drop into the
+   *  builder. The old deck stays in the library, badged if it has unsaved edits. */
   function startNew() {
-    void persistDeckMeta().finally(() => {
+    void persistDraft().finally(() => {
       clearStudio();
       void setCurrentDeckId(null);
       setShowLibrary(false);
@@ -430,18 +550,21 @@ export function PresentationTool() {
 
   /** Load a saved deck into the studio: reconstruct the build, hydrate every bit
    *  of state, swap the audio URL, mark it current. `play` starts it from the top.
+   *  Any staged draft is applied ON TOP of the committed deck and the studio opens
+   *  dirty, so you resume exactly where you left off and still choose whether to
+   *  keep it. `ignoreDraft` reopens the committed version (that's Discard).
    *  A stale/corrupt entry is dropped rather than left dangling in the gallery. */
   async function restoreDeck(
     id: string,
-    opts?: { play?: boolean; silent?: boolean },
+    opts?: { play?: boolean; silent?: boolean; ignoreDraft?: boolean },
     knownEntries?: DeckIndexEntry[],
   ) {
     setLibraryBusy(true);
     try {
-      // Flush any un-debounced edit to the CURRENTLY-open deck before we swap it
-      // out — persistDeckMeta reads the still-current closure state. No-op at
-      // mount (no deck open yet) and when nothing changed.
-      await persistDeckMeta();
+      // Stage any un-debounced edit to the CURRENTLY-open deck before we swap it
+      // out — persistDraft reads the still-current closure state. No-op at mount
+      // (no deck open yet) and when nothing changed.
+      await persistDraft();
       const opened = await openDeck(id);
       if (!opened) {
         setSavedDecks(await deleteDeck(id));
@@ -450,14 +573,16 @@ export function PresentationTool() {
         return;
       }
       const h = hydrateDeck(opened);
+      // The staged edit, if any: what the user last saw, still uncommitted.
+      const draft = opts?.ignoreDraft ? null : opened.draft;
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       const url = URL.createObjectURL(h.build.audio);
       audioUrlRef.current = url;
       setAudioUrl(url);
 
       setBuild(h.build);
-      setSlides(h.slides);
-      setTheme(h.theme);
+      setSlides(draft?.slides ?? h.slides);
+      setTheme(draft?.theme ?? h.theme);
       setText(h.source.text);
       setFileName(h.source.fileName);
       setVoice(h.settings.voice);
@@ -468,9 +593,12 @@ export function PresentationTool() {
       // The brain-availability effect corrects this to false if no brain is installed.
       setUseBrain(h.settings.useBrain);
       synthParamsRef.current = h.synthParams;
+      builtInputsRef.current = { granularity: h.settings.granularity, voice: h.settings.voice };
+      setLastRebuild(null);
 
       const entry = (knownEntries ?? savedDecks).find((d) => d.id === id);
-      const title = entry?.title ?? defaultDeckTitle(h.source, h.slides);
+      const savedTitle = entry?.title ?? defaultDeckTitle(h.source, h.slides);
+      const title = draft?.title ?? savedTitle;
       setDeckId(id);
       setDeckTitle(title);
       setActiveIndex(0);
@@ -482,10 +610,17 @@ export function PresentationTool() {
       setError(null);
       await setCurrentDeckId(id);
 
-      // Prime the guards so the restore itself doesn't re-save; a record with no
-      // stored thumbnail (older deck) still regenerates one on the next tick.
-      savedSigRef.current = deckSignature(h.slides, h.theme, title);
+      // Prime the guards so the restore itself neither re-stages nor re-commits.
+      // The COMMITTED signature is the deck as saved; when a draft was applied the
+      // studio is legitimately dirty and says so. A record with no stored
+      // thumbnail (older deck) still regenerates one on the next tick.
+      committedSigRef.current = deckSignature(h.slides, h.theme, savedTitle);
+      draftSigRef.current = deckSignature(draft?.slides ?? h.slides, draft?.theme ?? h.theme, title);
       thumbDeckRef.current = entry?.thumbnail ? id : null;
+      setDirty(draftSigRef.current !== committedSigRef.current);
+      setSavedAt(entry?.updatedAt ?? null);
+      if (opts?.ignoreDraft) await deleteDeckDraft(id);
+      setDraftIds(await draftIdSet());
 
       if (opts?.play) setAutoplayNonce((n) => n + 1);
     } catch (e) {
@@ -495,42 +630,130 @@ export function PresentationTool() {
     }
   }
 
-  /** Persist a content/design/timing edit (never the audio). Debounced by the
-   *  effect below; a no-op when nothing meaningful changed and a thumbnail exists. */
-  async function persistDeckMeta() {
+  /** The ids that currently hold unsaved edits (for the gallery badges). */
+  async function draftIdSet(): Promise<Set<string>> {
+    return new Set(await getDraftIds());
+  }
+
+  /** Render slide 1 for the card/preview. Null until the icons have rasterised. */
+  function currentThumbnail(): string | undefined {
+    return slides[0] ? renderDeckThumbnail(slides[0], assets) ?? undefined : undefined;
+  }
+
+  /**
+   * STAGE a content/design/timing edit (never the audio). Debounced by the effect
+   * below and flushed on unmount. This writes the `draft` record only: the saved
+   * deck, its card and its position in the gallery do not move — so opening a
+   * deck to try something out costs nothing, but nothing is ever lost either.
+   */
+  async function persistDraft() {
     const id = deckId;
     if (!id) return;
     const sig = deckSignature(slides, theme, deckTitle);
-    const needThumb = thumbDeckRef.current !== id;
-    if (sig === savedSigRef.current && !needThumb) return;
-    const thumb = slides[0] ? renderDeckThumbnail(slides[0], assets) ?? undefined : undefined;
-    savedSigRef.current = sig;
-    if (thumb != null) thumbDeckRef.current = id;
+    if (sig === draftSigRef.current) return;
+    draftSigRef.current = sig;
+    // Back to what's saved (an undo, or a tweak reverted by hand) — drop the
+    // staged copy instead of writing an identical one, so the deck reads clean.
+    if (sig === committedSigRef.current) {
+      setDirty(false);
+      try {
+        await deleteDeckDraft(id);
+        setDraftIds(await draftIdSet());
+      } catch {
+        /* a failed draft write must never interrupt the edit */
+      }
+      return;
+    }
+    setDirty(true);
     try {
-      setSavedDecks(await saveDeckMeta({ id, title: deckTitle, slides, theme, thumbnail: thumb }));
+      await saveDeckDraft({ id, title: deckTitle, slides, theme, updatedAt: Date.now() });
+      setDraftIds(await draftIdSet());
     } catch {
-      /* a failed autosave must never interrupt the edit */
+      /* a failed draft write must never interrupt the edit */
     }
   }
   // Keep the flush ref pointing at the current closure every render.
-  persistRef.current = persistDeckMeta;
+  persistRef.current = persistDraft;
+
+  /** COMMIT the staged edit — the explicit Save. This is the only path (besides a
+   *  re-voice, which is equally explicit) that rewrites the saved deck. */
+  async function saveDeck() {
+    const id = deckId;
+    if (!id || saving) return;
+    const sig = deckSignature(slides, theme, deckTitle);
+    const needThumb = thumbDeckRef.current !== id;
+    if (sig === committedSigRef.current && !needThumb) {
+      setDirty(false);
+      return;
+    }
+    setSaving(true);
+    const thumb = currentThumbnail();
+    if (thumb != null) thumbDeckRef.current = id;
+    try {
+      setSavedDecks(
+        await saveDeckMeta({
+          id,
+          title: deckTitle,
+          slides,
+          theme,
+          thumbnail: thumb,
+          // Icons picked since the build resolved live, so they exist only in
+          // memory until now — commit them or reopening would show gaps.
+          icons: build ? [...build.icons.entries()] : undefined,
+        }),
+      );
+      markCommitted(slides, theme, deckTitle);
+      setDraftIds(await draftIdSet());
+    } catch (e) {
+      // Unlike a staged write, a failed SAVE must be visible: the user asked for
+      // this and would otherwise believe their work is committed.
+      setError(`Couldn't save this presentation: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** Throw the staged edit away and reload the deck as last saved. */
+  async function discardDraft() {
+    const id = deckId;
+    if (!id || saving) return;
+    // Claim the CURRENT state as already-staged so neither the pending debounce
+    // nor restoreDeck's own flush re-writes the draft we're about to delete.
+    draftSigRef.current = deckSignature(slides, theme, deckTitle);
+    await deleteDeckDraft(id).catch(() => {});
+    await restoreDeck(id, { ignoreDraft: true, silent: true });
+  }
 
   // ── Gallery actions ────────────────────────────────────────────────────────
   function handleRename(id: string, title: string) {
-    if (id === deckId) setDeckTitle(title); // the open deck's autosave persists it
+    // A rename from the gallery is its own explicit commit (the card's field
+    // commits on Enter/blur), so it lands on the saved deck immediately. Retitle
+    // BOTH baselines — the store does the same to the draft record — so the
+    // rename doesn't read as an unsaved edit, and any other pending edit stays
+    // exactly as unsaved as it was.
+    if (id === deckId) {
+      setDeckTitle(title);
+      committedSigRef.current = withSigTitle(committedSigRef.current, title);
+      draftSigRef.current = withSigTitle(draftSigRef.current, title);
+    }
     void renameDeck(id, title).then(setSavedDecks);
   }
   function handleDuplicate(id: string) {
     const src = savedDecks.find((d) => d.id === id);
     const title = `${src?.title ?? 'Presentation'} copy`.slice(0, 80);
     setLibraryBusy(true);
-    void duplicateDeck(id, title)
+    // Copying the OPEN deck must copy what's on screen, so stage first — the
+    // store carries any draft across to the copy.
+    void (id === deckId ? persistDraft() : Promise.resolve())
+      .then(() => duplicateDeck(id, title))
       .then(setSavedDecks)
+      .then(async () => setDraftIds(await draftIdSet()))
       .finally(() => setLibraryBusy(false));
   }
   function handleDelete(id: string) {
-    void deleteDeck(id).then((list) => {
+    void deleteDeck(id).then(async (list) => {
       setSavedDecks(list);
+      setDraftIds(await draftIdSet()); // deleting a deck purges its draft too
       if (id === deckId) {
         clearStudio();
         void setCurrentDeckId(null);
@@ -545,9 +768,10 @@ export function PresentationTool() {
     let active = true;
     void (async () => {
       try {
-        const [idx, current] = await Promise.all([getIndex(), getCurrentDeckId()]);
+        const [idx, current, drafts] = await Promise.all([getIndex(), getCurrentDeckId(), draftIdSet()]);
         if (!active) return;
         setSavedDecks(idx);
+        setDraftIds(drafts);
         if (current && idx.some((d) => d.id === current)) {
           await restoreDeck(current, { silent: true }, idx);
         } else {
@@ -569,22 +793,57 @@ export function PresentationTool() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-save latest state: debounce content/design/timing edits to the open deck
-  // (meta + thumbnail). Audio-changing edits save through their own path. Runs
-  // only for a saved deck in the ready studio, never during the mount restore.
+  // Stage the latest state: debounce content/design/timing edits into the DRAFT
+  // record for the open deck. This is crash-safety, not a save — the deck itself
+  // is untouched until Save. Audio-changing edits commit through their own path.
+  // Runs only for a saved deck in the ready studio, never during the mount restore.
   useEffect(() => {
     if (!deckId || status !== 'ready' || restoring) return;
-    const handle = window.setTimeout(() => void persistDeckMeta(), 700);
+    const handle = window.setTimeout(() => void persistDraft(), 700);
     return () => window.clearTimeout(handle);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deckId, status, restoring, slides, theme, deckTitle, assets]);
 
   // Flush the pending edit on UNMOUNT — switching the inner tab or closing the
-  // side panel unmounts this panel and would otherwise cancel the debounced save,
-  // losing the last change. persistDeckMeta self-guards, so this is a no-op when
-  // nothing is pending. Best-effort on a full panel close; reliable on tab switch
-  // (the JS realm survives, so the IndexedDB write completes).
+  // side panel unmounts this panel and would otherwise cancel the debounced write,
+  // losing the last change. It lands in the draft (still unsaved), and persistDraft
+  // self-guards, so this is a no-op when nothing is pending. Best-effort on a full
+  // panel close; reliable on tab switch (the JS realm survives, so the write lands).
   useEffect(() => () => void persistRef.current(), []);
+
+  // Backfill the gallery bitmap. A freshly built (or older, thumbnail-less) deck
+  // has no picture until the icons have rasterised, and the thumbnail is DERIVED —
+  // not something the user typed — so it writes itself without needing a Save and
+  // without moving the deck's edited-at. Only ever runs on a clean deck: while
+  // you have unsaved edits the card must keep showing the saved version.
+  useEffect(() => {
+    if (!deckId || status !== 'ready' || restoring || dirty) return;
+    if (thumbDeckRef.current === deckId) return;
+    const handle = window.setTimeout(() => {
+      const thumb = currentThumbnail();
+      if (!thumb) return;
+      thumbDeckRef.current = deckId;
+      void saveDeckThumbnail(deckId, thumb).then(setSavedDecks).catch(() => {});
+    }, 400);
+    return () => window.clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckId, status, restoring, dirty, slides, assets]);
+
+  // ⌘S / Ctrl+S commits — the gesture everyone already has in their fingers for
+  // exactly this. Scoped to a dirty, ready studio so it never swallows the
+  // browser's own Save on the builder screen.
+  useEffect(() => {
+    if (!deckId || status !== 'ready') return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault();
+        void saveDeck();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckId, status, slides, theme, deckTitle, assets, saving]);
 
   function loadFile(file: File) {
     if (!looksLikeText(file)) {
@@ -699,6 +958,8 @@ export function PresentationTool() {
       // Remember exactly how this deck was voiced, so a later per-slide re-synth
       // (the narration editor) matches its batching + pace.
       synthParamsRef.current = { speed, mode: splitMode, sentencePauseMs };
+      builtInputsRef.current = { granularity, voice };
+      setLastRebuild(null);
 
       setBuild(result);
       setSlides(result.slides);
@@ -709,14 +970,16 @@ export function PresentationTool() {
       void patchSettings({ ttsVoice: voice });
 
       // Save the finished deck to the library right away, so switching the inner
-      // tab (which unmounts this panel) can't lose it. The thumbnail fills in on
-      // the next tick once the icons rasterise — see the auto-save effect.
+      // tab (which unmounts this panel) can't lose it. A BUILD is not an edit —
+      // the user asked for this deck, so it starts committed and clean; only what
+      // they change afterwards has to be saved. The thumbnail fills in on the next
+      // tick once the icons rasterise — see the backfill effect.
       const id = newDeckId();
       const title = defaultDeckTitle({ text, fileName }, result.slides);
       setDeckId(id);
       setDeckTitle(title);
-      savedSigRef.current = deckSignature(result.slides, resolvedTheme, title);
-      thumbDeckRef.current = null; // force the first autosave to capture a thumbnail
+      markCommitted(result.slides, resolvedTheme, title);
+      thumbDeckRef.current = null; // force the backfill to capture a thumbnail
       try {
         const payload = buildToPayload({
           id,
@@ -728,6 +991,7 @@ export function PresentationTool() {
           synthParams: synthParamsRef.current,
         });
         setSavedDecks(await createDeck({ payload, title, audio: result.audio, pcm: result.perSection ?? null }));
+        setDraftIds(await draftIdSet());
       } catch (err) {
         // A save failure must not sink the build — the deck still works in-memory.
         console.warn('Could not save the presentation to the library:', err);
@@ -743,6 +1007,187 @@ export function PresentationTool() {
     } finally {
       buildAbortRef.current = null;
       setGovernorSnap(null); // clear the cooldown/pause status once the build ends
+    }
+  }
+
+  // ── Rebuild: apply the edit, keep the deck ─────────────────────────────────
+  //
+  // "Rebuild" used to mean `generate()` again — a second full build that discarded
+  // every layout, point, pictogram and per-slide decision in order to apply
+  // whatever had been typed since. These three pieces make it mean what the word
+  // implies instead: work out what changed, keep the rest, and say which is which.
+
+  /**
+   * Can this deck take an INCREMENTAL rebuild, or does it have to start over?
+   *
+   * Three conditions, each of which is a real structural requirement rather than
+   * caution:
+   *   • a finished deck to diff against, with the sections it was built from;
+   *   • one slide per section — the studio can split or add slides by hand, and a
+   *     deck that has been re-cut no longer has a slide↔section correspondence to
+   *     carry design across;
+   *   • the same sectioning granularity, or the two documents are cut differently
+   *     and nothing would match anyway (see builtInputsRef).
+   * Plus the user not having asked for a full rebuild, which is the whole point of
+   * offering the choice.
+   */
+  function canRebuildIncrementally(): boolean {
+    return !!(
+      build &&
+      status === 'ready' &&
+      build.sections.length > 0 &&
+      slides.length === build.sections.length &&
+      rebuildScope !== 'full' &&
+      granularity === builtInputsRef.current.granularity
+    );
+  }
+
+  /** Have the VOICE settings moved since this deck was recorded? Then every
+   *  section has to be re-recorded even where its text is untouched, or the deck
+   *  would be half in each voice. */
+  function voiceSettingsChanged(): boolean {
+    const p = synthParamsRef.current;
+    return (
+      voice !== builtInputsRef.current.voice ||
+      speed !== p.speed ||
+      splitMode !== p.mode ||
+      sentencePauseMs !== p.sentencePauseMs
+    );
+  }
+
+  /** The Build/Rebuild button: one entry point that routes to the incremental
+   *  path when it is available and to the from-scratch build when it is not. */
+  async function runBuild() {
+    if (canRebuildIncrementally()) await rebuildDeck();
+    else await generate();
+  }
+
+  /**
+   * Apply the document's edits to the existing deck.
+   *
+   * Deliberately does NOT re-run auto style selection: the deck's look was chosen
+   * (or accepted) already, and re-picking it on a text edit would change every
+   * slide's art direction as a side effect of fixing a typo. The writer is handed
+   * the style the deck is actually rendering with, so a new slide is written in
+   * the same voice as its neighbours.
+   */
+  async function rebuildDeck() {
+    if (!build) return;
+    setError(null);
+    setProg(null);
+    setModelPct(null);
+    setLastRebuild(null);
+    const ac = new AbortController();
+    buildAbortRef.current = ac;
+    setStatus('building');
+
+    try {
+      await ensureVoiceModel(ac.signal);
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      setStatus('building');
+      setModelPct(null);
+
+      const brain = useBrain && brainReady ? await getSharedBrain() : null;
+      const g = GRANULARITY.find((x) => x.id === granularity)!;
+      const governor = new GenerationGovernor({
+        cooldownEvery,
+        cooldownMs: cooldownSeconds * 1000,
+        onChange: setGovernorSnap,
+      });
+      governorRef.current = governor;
+
+      // A voice change re-records everything; otherwise the deck keeps the exact
+      // batching and pace it was recorded with, so a re-voiced section seams into
+      // its neighbours instead of standing out.
+      const renarrate = voiceSettingsChanged();
+      const synth = renarrate
+        ? { speed, mode: splitMode, sentencePauseMs }
+        : synthParamsRef.current;
+
+      const result = await rebuildPresentation({
+        markdown: text,
+        prior: {
+          sections: build.sections,
+          // The EDITED slides, not `build.slides` — preserving the deck the user
+          // has been working on is the entire point.
+          slides,
+          perSection: build.perSection ?? null,
+          icons: build.icons,
+          voice: build.voice,
+        },
+        policy: rebuildScope,
+        ttsProvider: getSharedTtsProvider(),
+        brain,
+        style: resolveVisualStyle(theme),
+        sectionTokens: g.tokens,
+        hardBreakLevel: g.hardBreakLevel,
+        renarrate,
+        ttsOptions: { voice: renarrate ? voice : build.voice, ...synth },
+        signal: ac.signal,
+        governor,
+        onProgress: setProg,
+      });
+
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      const url = URL.createObjectURL(result.audio);
+      audioUrlRef.current = url;
+      setAudioUrl(url);
+
+      synthParamsRef.current = synth;
+      builtInputsRef.current = { granularity, voice: result.voice };
+      setBuild(result);
+      setSlides(result.slides);
+      setLastRebuild(result.plan);
+      // The deck can be shorter now; keep the selection on a slide that exists.
+      setActiveIndex((i) => Math.min(i, Math.max(0, result.slides.length - 1)));
+      setStatus('ready');
+      if (renarrate) void patchSettings({ ttsVoice: voice });
+
+      // Persist: a rebuild moves the source, the sections, the slides AND the
+      // audio, so it commits the whole payload (see saveDeckRebuild) rather than
+      // being staged behind a Save — the new narration has nowhere else to live.
+      if (deckId) {
+        const title = deckTitle || defaultDeckTitle({ text, fileName }, result.slides);
+        markCommitted(result.slides, theme, title);
+        setDeckTitle(title);
+        const thumb = result.slides[0] ? (renderDeckThumbnail(result.slides[0], assets) ?? undefined) : undefined;
+        if (thumb != null) thumbDeckRef.current = deckId;
+        try {
+          setSavedDecks(
+            await saveDeckRebuild({
+              payload: buildToPayload({
+                id: deckId,
+                build: result,
+                slides: result.slides,
+                theme,
+                source: { text, fileName },
+                settings: { granularity, useBrain, voice: result.voice, speed: synth.speed, splitMode: synth.mode, sentencePauseMs: synth.sentencePauseMs },
+                synthParams: synth,
+              }),
+              title,
+              audio: result.audio,
+              pcm: result.perSection ?? null,
+              thumbnail: thumb,
+            }),
+          );
+          setDraftIds(await draftIdSet());
+        } catch (err) {
+          // The rebuilt deck still works in memory; a failed save must not undo it.
+          console.warn('Could not save the rebuilt presentation to the library:', err);
+        }
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        // The previous deck is untouched — the rebuild is atomic by construction.
+        setStatus('ready');
+        setProg(null);
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+        setStatus('error');
+      }
+    } finally {
+      buildAbortRef.current = null;
+      setGovernorSnap(null);
     }
   }
 
@@ -787,11 +1232,74 @@ export function PresentationTool() {
     return (fileName ? fileName.replace(/\.[^.]+$/, '') : 'presentation').replace(/[^\w.-]+/g, '_').slice(0, 60) || 'presentation';
   }
 
+  // ── Icons, without a rebuild ─────────────────────────────────────────────
+  // The deck's `icons` map used to be written once, during the build, from
+  // keywords the model wrote. Changing an icon therefore meant rebuilding — TTS
+  // and all — which is why nobody changed icons. These two pieces make the map
+  // live: the picker pushes artwork in as it is chosen, and anything the map is
+  // missing is fetched in the background. Both go through `setBuild`, so the
+  // rasteriser (useRenderAssets, keyed on the map's contents) redraws the stage
+  // and every thumbnail on the next frame.
+
+  /** Artwork the picker already has → straight into the deck, no request. */
+  function learnIcon(name: string, svg: string) {
+    const key = normalizeKeyword(name);
+    if (!key) return;
+    setBuild((prev) => {
+      if (!prev || prev.icons.get(key)?.svg === svg) return prev;
+      return { ...prev, icons: new Map(prev.icons).set(key, { name: key, svg }) };
+    });
+  }
+
+  /** Every icon the deck's slides ask for that the map can't draw yet, as a
+   *  stable key. Covers all four ways a gap appears: a deck saved before the
+   *  picker existed, an icon picked while offline, a keyword the model wrote,
+   *  and a slide pasted in from elsewhere. */
+  const unresolvedIcons = useMemo(() => {
+    if (!build) return '';
+    const want = new Set<string>();
+    for (const s of slides) {
+      for (const name of usedIcons(s.iconKeywords, s.bullets.length)) {
+        const key = normalizeKeyword(name);
+        if (key && !build.icons.has(key)) want.add(key);
+      }
+    }
+    return [...want].sort().join(' ');
+  }, [slides, build]);
+
+  useEffect(() => {
+    if (!unresolvedIcons) return;
+    let live = true;
+    // preload() records an entry for EVERY keyword, including the ones that
+    // resolve to nothing. That is what terminates this loop: the next pass finds
+    // the key present and asks for nothing, whether or not artwork was found.
+    void sharedIconLibrary()
+      .preload(unresolvedIcons.split(' '))
+      .then((resolved) => {
+        if (!live || !resolved.size) return;
+        setBuild((prev) => (prev ? { ...prev, icons: new Map([...prev.icons, ...resolved]) } : prev));
+      })
+      .catch(() => {
+        /* offline is not an error here — the slide just draws without the icon */
+      });
+    return () => {
+      live = false;
+    };
+  }, [unresolvedIcons]);
+
+  /** The fields that are the AUTHOR's words rather than the deck's design. Editing
+   *  any of them LOCKS the slide against being re-written by a later rebuild — see
+   *  Slide.edited and rebuildPlan's `locked`. Design changes (colours, motion,
+   *  layout, logo) are not in this list: they are already carried across a rebuild
+   *  untouched, and they say nothing about who wrote the text. */
+  const CONTENT_FIELDS: (keyof TimedSlide)[] = ['title', 'headline', 'subhead', 'bullets', 'iconKeywords'];
+
   function patchSlide(patch: Partial<TimedSlide>) {
+    const authored = CONTENT_FIELDS.some((k) => k in patch);
     setSlides((prev) =>
       prev.map((s, i) => {
         if (i !== activeIndex) return s;
-        const next = { ...s, ...patch };
+        const next = { ...s, ...patch, ...(authored ? { edited: true } : null) };
         // Re-choreograph on EDIT rather than patching the existing cues. Editing
         // a bullet changes the text the anchor matched on, and adding or removing
         // one shifts every cue key after it — a patched map would leave the new
@@ -904,6 +1412,7 @@ export function PresentationTool() {
             ...child,
             title: content.title,
             headline: content.headline,
+            subhead: content.subhead,
             bullets: content.bullets,
             iconKeywords: content.iconKeywords,
             layout: content.layout,
@@ -980,10 +1489,13 @@ export function PresentationTool() {
       setSlides(result.slides);
 
       // Persist the re-voiced deck: the MP3, PCM and audio-derived fields all
-      // changed, so this goes through the audio-save path (not the meta debounce).
+      // changed, so this goes through the audio-save path (not the draft debounce).
+      // Re-voicing is explicit AND expensive — it can't be staged behind a Save
+      // (the new audio has nowhere else to live), so it COMMITS the state it was
+      // run on and clears the draft. That's why the studio goes clean here.
       if (deckId) {
         const thumb = result.slides[0] ? renderDeckThumbnail(result.slides[0], assets) ?? undefined : undefined;
-        savedSigRef.current = deckSignature(result.slides, theme, deckTitle); // pre-empt a duplicate meta save
+        markCommitted(result.slides, theme, deckTitle);
         if (thumb != null) thumbDeckRef.current = deckId;
         try {
           setSavedDecks(
@@ -999,6 +1511,7 @@ export function PresentationTool() {
               thumbnail: thumb,
             }),
           );
+          setDraftIds(await draftIdSet());
         } catch (err) {
           console.warn('Could not save the re-voiced narration to the library:', err);
         }
@@ -1035,6 +1548,7 @@ export function PresentationTool() {
             ...s,
             title: content.title,
             headline: content.headline,
+            subhead: content.subhead,
             bullets: content.bullets,
             iconKeywords: content.iconKeywords,
             layout: content.layout,
@@ -1192,12 +1706,43 @@ export function PresentationTool() {
     return { slideCount, seconds: Math.round(chars / CHARS_PER_SEC), exact: chars <= EXACT_SPLIT_LIMIT };
   }, [text, chars, granularity]);
 
+  // ── What a rebuild WOULD do, before you press it ───────────────────────────
+  //
+  // The plan is pure and cheap — the sectioner plus a string diff, no model and no
+  // audio — so it can be computed as the user types and shown next to the button.
+  // That turns "Rebuild" from a leap of faith into a described action: you can see
+  // that eleven slides are kept and one is re-voiced BEFORE committing minutes of
+  // synthesis to it. Skipped above EXACT_SPLIT_LIMIT for the same reason the slide
+  // estimate is: tokenising a huge document on every keystroke would jank the
+  // textarea, and the exact plan still runs at rebuild time.
+  const rebuildPreview = useMemo(() => {
+    if (!build || status !== 'ready' || !build.sections.length) return null;
+    if (rebuildScope === 'full' || chars > EXACT_SPLIT_LIMIT) return null;
+    if (slides.length !== build.sections.length) return null;
+    if (granularity !== builtInputsRef.current.granularity) return null;
+    const g = GRANULARITY.find((x) => x.id === granularity)!;
+    const next = splitMarkdownSections(text, { maxTokens: g.tokens, hardBreakLevel: g.hardBreakLevel });
+    if (!next.length) return null;
+    const locked = new Set<number>();
+    slides.forEach((s, i) => {
+      if (s.edited) locked.add(i);
+    });
+    return planRebuild(build.sections, next, {
+      policy: rebuildScope,
+      locked,
+      audioReusable: (build.perSection?.length ?? 0) === build.sections.length,
+      renarrate: voiceSettingsChanged(),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [build, status, slides, text, chars, granularity, rebuildScope, voice, speed, splitMode, sentencePauseMs]);
+
   return (
     <div className="pg-panel">
       {showLibrary ? (
         <PresentationLibrary
           decks={savedDecks}
           currentId={deckId}
+          draftIds={draftIds}
           busy={libraryBusy}
           onNew={startNew}
           onOpen={(id) => void restoreDeck(id)}
@@ -1209,7 +1754,9 @@ export function PresentationTool() {
       ) : (
         <>
       {/* A slim bar to reach the saved-deck gallery from anywhere in the builder
-          or studio, plus a "Saved" cue so the persistence is legible. */}
+          or studio, plus the SAVE STATE — the one place that answers "is what I'm
+          looking at what's stored?". It lives up here, outside the scrolling
+          studio, because the answer has to be true at every scroll position. */}
       <div className="pv-topbar">
         <button
           className="pv-lib-btn"
@@ -1219,9 +1766,51 @@ export function PresentationTool() {
           <PresentationIcon size={15} /> Library{savedDecks.length ? ` · ${savedDecks.length}` : ''}
         </button>
         {deckId && (
-          <span className="pv-saved-hint" title="Auto-saved to your library">
-            <CheckIcon size={13} /> Saved
-          </span>
+          <div className={`pv-savebar${dirty ? ' dirty' : ''}`}>
+            {/* One live region for the whole state, so a screen reader hears
+                "Unsaved changes" / "Saved" once — not a button label churning. */}
+            <span
+              className={dirty ? 'pv-save-state unsaved' : 'pv-save-state saved'}
+              aria-live="polite"
+              title={
+                dirty
+                  ? 'Your edits are kept safe but are not in the saved presentation yet'
+                  : savedAt
+                    ? `Last saved ${new Date(savedAt).toLocaleString()}`
+                    : 'Saved to your library'
+              }
+            >
+              {dirty ? (
+                <>
+                  <span className="pv-save-dot" aria-hidden /> Unsaved changes
+                </>
+              ) : (
+                <>
+                  <CheckIcon size={13} /> Saved
+                </>
+              )}
+            </span>
+            {dirty && (
+              <>
+                <button
+                  className="pv-save-btn"
+                  onClick={() => void saveDeck()}
+                  disabled={saving || libraryBusy}
+                  title="Save these changes to your presentation (⌘S)"
+                >
+                  {saving ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  className="pv-discard-btn"
+                  onClick={() => void discardDraft()}
+                  disabled={saving || libraryBusy}
+                  title="Throw these changes away and reload the saved version"
+                >
+                  Discard
+                </button>
+              </>
+            )}
+          </div>
         )}
       </div>
 
@@ -1536,9 +2125,66 @@ export function PresentationTool() {
             </>
           )}
 
+          {/* ── Rebuild scope ────────────────────────────────────────────────
+              Only shown once there IS a deck, because it is meaningless before
+              one: the first build has nothing to preserve. Placed directly above
+              the button it governs, with the plan it produces underneath, so the
+              chain reads scope → consequence → action in one glance. */}
+          {build && status === 'ready' && (
+            <section className="pv-step">
+              <h4 className="pv-step-title">
+                <SparkleIcon size={14} /> What a rebuild changes
+                <span className="pv-step-hint">Keep the deck you've built; apply only what you edited</span>
+              </h4>
+              <Segmented
+                options={REBUILD_SCOPES.map((o) => ({ id: o.id, label: o.label }))}
+                value={rebuildScope}
+                onChange={(id) => {
+                  const scope = id as RebuildPolicy;
+                  setRebuildScope(scope);
+                  void patchSettings({ deckRebuildScope: scope });
+                }}
+                disabled={busy}
+              />
+              <p className="pv-note">{REBUILD_SCOPES.find((o) => o.id === rebuildScope)?.hint}</p>
+              {slides.length !== build.sections.length ? (
+                <p className="pv-note">
+                  This deck's slides were re-cut by hand, so its slides no longer line up with the document's
+                  sections — a rebuild starts fresh.
+                </p>
+              ) : granularity !== builtInputsRef.current.granularity ? (
+                <p className="pv-note">
+                  Slide length changed since this deck was built, so the document is divided differently now — a
+                  rebuild starts fresh.
+                </p>
+              ) : rebuildPreview ? (
+                <div className={`pv-rebuild-plan${rebuildPreview.noop ? ' clean' : ''}`} aria-live="polite">
+                  {rebuildPreview.noop ? (
+                    <>
+                      <CheckCircleIcon size={13} /> Nothing has changed — the deck is up to date.
+                    </>
+                  ) : (
+                    <>
+                      <span className="pv-plan-line">{describePlan(rebuildPreview)}</span>
+                      {rebuildPreview.counts.resynthesized > 0 && (
+                        <span className="pv-plan-sub">
+                          {rebuildPreview.counts.resynthesized === rebuildPreview.counts.total
+                            ? 'The whole narration will be re-recorded.'
+                            : `Only ${rebuildPreview.counts.resynthesized} of ${rebuildPreview.counts.total} slide${
+                                rebuildPreview.counts.total === 1 ? '' : 's'
+                              } needs new audio — the rest keeps the recording you already have.`}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : null}
+            </section>
+          )}
+
           {/* ── Action ───────────────────────────────────────────────────── */}
           {!busy ? (
-            <button className="btn block pg-generate" onClick={() => void generate()} disabled={!text.trim() || exporting}>
+            <button className="btn block pg-generate" onClick={() => void runBuild()} disabled={!text.trim() || exporting}>
               {build ? 'Rebuild presentation' : 'Build presentation'}
             </button>
           ) : (
@@ -1561,6 +2207,15 @@ export function PresentationTool() {
                   )}
                 </button>
               )}
+            </div>
+          )}
+
+          {/* What the last rebuild actually DID. The preview above is a promise;
+              this is the receipt, and they are worded the same way on purpose so
+              the two can be compared. */}
+          {!busy && lastRebuild && (
+            <div className="pv-rebuild-plan done" aria-live="polite">
+              <CheckCircleIcon size={13} /> <span className="pv-plan-line">{describePlan(lastRebuild)}</span>
             </div>
           )}
         </div>
@@ -1633,9 +2288,10 @@ export function PresentationTool() {
             </span>
           </div>
 
-          {/* The deck's NAME — the handle it lives under in the library. Editing it
-              flows through the same auto-save as any other edit (deckTitle is a
-              dependency of the meta-save effect), so there is no explicit commit. */}
+          {/* The deck's NAME — the handle it lives under in the library. Renaming
+              here is an edit like any other: staged, and committed by Save. (The
+              gallery card's rename is the immediate-commit path — it has its own
+              Enter/blur gesture.) */}
           {deckId && (
             <label className="pv-deck-titlebar">
               <span className="pv-deck-titlebar-label">Name</span>
@@ -1702,7 +2358,9 @@ export function PresentationTool() {
               slide={slides[activeIndex]}
               theme={theme}
               icons={assets.icons}
+              iconVectors={assets.iconVectors}
               logo={assets.logo}
+              onLearnIcon={learnIcon}
               onClose={() => setDesignOpen(false)}
               // Bridge to the spoken script: the editor's Content tab links here,
               // where a text change is re-voiced (TTS) and the deck realigned.
@@ -1779,7 +2437,7 @@ export function PresentationTool() {
               role="tabpanel"
               aria-labelledby="pv-studio-tab-export"
             >
-              {exporting ? (
+              {videoProg !== null ? (
                 <ProgressBar
                   fraction={videoProg?.fraction ?? 0}
                   message={videoProg?.message}
@@ -1795,6 +2453,20 @@ export function PresentationTool() {
                   <button className="btn block pg-generate" onClick={() => void exportVideo()}>
                     <FilmIcon size={16} /> Export narrated video
                   </button>
+                  <IllustratorExportPanel
+                    slides={slides}
+                    theme={theme}
+                    assets={assets}
+                    transcript={build?.transcript ?? []}
+                    audio={build?.audio ?? null}
+                    pcm={build?.perSection ?? null}
+                    durationSeconds={build?.durationSeconds ?? 0}
+                    baseName={baseName()}
+                    title={fileName || 'Presentation'}
+                    getExportCanvas={getExportCanvas}
+                    busy={videoProg !== null || applying}
+                    onBusyChange={setVectorExporting}
+                  />
                   <div className="pg-result-actions">
                     <button className="btn ghost pg-download" onClick={() => void download('mp3')}>
                       <DownloadIcon size={15} /> MP3
@@ -1840,6 +2512,7 @@ export function PresentationTool() {
               <SlideEditor
                 slide={slides[activeIndex]}
                 onChange={patchSlide}
+                onLearnIcon={learnIcon}
                 slideCount={slides.length}
                 deckTotal={deckTotal}
                 onSetEnd={setActiveSlideEnd}

@@ -4,6 +4,7 @@ import type { PresentationBuild } from '../core/buildPresentation';
 import type { TimedSlide } from '../core/slideRender';
 import type { DeckTheme } from '../core/slideTheme';
 import type { ResolvedIcon } from '../core/slideIcons';
+import { normalizeCustomSpec, specFromPreset } from '../core/slideCustomLayout';
 
 const theme = { presetId: 'p', background: '#111', accent: '#0af', foreground: '#eee', styleId: 'editorial' } as unknown as DeckTheme;
 
@@ -140,5 +141,80 @@ describe('per-slide images round-trip', () => {
     const h = hydrateDeck({ payload: p, audio: new Blob(['z']), pcm: null });
     expect(h.slides[0].images).toEqual(withImages[0].images);
     expect(h.slides[0].images?.[0].src).toBe('data:image/gif;base64,R0lGOD');
+  });
+});
+
+describe('a custom layout round-trips', () => {
+  // Same contract as the images above, and it matters for the same reason: a
+  // composed arrangement is plain JSON on the slide's overrides (and on the deck
+  // theme), so it survives save → hydrate with NO serialiser change. If it ever
+  // stopped, a saved deck would reopen drawing something the user did not build.
+  const spec = specFromPreset('feature-grid');
+  const customSlides = [
+    {
+      index: 0,
+      title: 'One',
+      start: 0,
+      end: 10,
+      duration: 10,
+      overrides: { layout: 'custom', customLayout: spec },
+    },
+  ] as unknown as TimedSlide[];
+
+  it('carries a per-slide arrangement through hydrateDeck untouched', () => {
+    const p = buildToPayload({ ...args, slides: customSlides });
+    const h = hydrateDeck({ payload: p, audio: new Blob(['z']), pcm: null });
+    expect(h.slides[0].overrides.layout).toBe('custom');
+    expect(h.slides[0].overrides.customLayout).toEqual(spec);
+    // …and it is still a spec the renderer accepts as-is.
+    expect(normalizeCustomSpec(h.slides[0].overrides.customLayout)).toEqual(spec);
+  });
+
+  it('carries the DECK-wide arrangement through hydrateDeck untouched', () => {
+    const deckTheme = { ...args.theme, layoutMode: 'custom', customLayout: spec };
+    const p = buildToPayload({ ...args, theme: deckTheme as typeof args.theme });
+    const h = hydrateDeck({ payload: p, audio: new Blob(['z']), pcm: null });
+    expect(h.theme.layoutMode).toBe('custom');
+    expect(h.theme.customLayout).toEqual(spec);
+  });
+});
+
+// The same contract, for the two TYPE settings — and it is worth its own block because
+// both are things a user will spend real time tuning. A dial that silently forgets its
+// value on reload is worse than no dial: the work is gone and nothing said so.
+describe('the type dials round-trip', () => {
+  it('carries per-slide alignment and point spacing through hydrateDeck', () => {
+    const tuned = [
+      {
+        index: 0,
+        title: 'One',
+        start: 0,
+        end: 10,
+        duration: 10,
+        overrides: { tierAlign: { title: 'center', subhead: 'right' }, typeSizing: { pointGap: 2.25 } },
+      },
+    ] as unknown as TimedSlide[];
+    const h = hydrateDeck({
+      payload: buildToPayload({ ...args, slides: tuned }),
+      audio: new Blob(['z']),
+      pcm: null,
+    });
+    expect(h.slides[0].overrides.tierAlign).toEqual({ title: 'center', subhead: 'right' });
+    expect(h.slides[0].overrides.typeSizing?.pointGap).toBe(2.25);
+  });
+
+  it('carries the DECK-wide alignment and point spacing through hydrateDeck', () => {
+    const deckTheme = {
+      ...args.theme,
+      tierAlign: { headline: 'center' as const },
+      typeSizing: { ...args.theme.typeSizing, pointGap: 0.75 },
+    };
+    const h = hydrateDeck({
+      payload: buildToPayload({ ...args, theme: deckTheme }),
+      audio: new Blob(['z']),
+      pcm: null,
+    });
+    expect(h.theme.tierAlign).toEqual({ headline: 'center' });
+    expect(h.theme.typeSizing?.pointGap).toBe(0.75);
   });
 });

@@ -256,6 +256,15 @@ export const LayoutIcon = (p: IconProps) => (
   </Icon>
 );
 
+/** The frame guide: the slide's edge, and the margin the composition keeps
+ *  inside it. Dashed inner rect because that is exactly what the overlay draws. */
+export const SafeAreaIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="3.5" y="5" width="17" height="14" rx="2" />
+    <rect x="7" y="8.5" width="10" height="7" rx="1" strokeDasharray="2.4 2" />
+  </Icon>
+);
+
 export const ContrastIcon = (p: IconProps) => (
   <Icon {...p}>
     <circle cx="12" cy="12" r="8.5" />
@@ -282,6 +291,33 @@ export const PencilIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M4 20l1-4L16.4 4.6a2.05 2.05 0 0 1 2.9 2.9L8 19l-4 1Z" />
     <path d="M14.5 6.5l3 3" />
+  </Icon>
+);
+
+/** A serif "A" with a baseline — the type-sizing tab. Drawn as a letterform
+ *  rather than the usual "Aa" pair so it still reads at 14px, where two glyphs
+ *  turn to mud. */
+export const TypeIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 17 10.4 5.5h1.2L17 17" />
+    <path d="M7.4 12.6h7.2" />
+    <path d="M4 20h16" />
+  </Icon>
+);
+
+export const SearchIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="11" cy="11" r="6.5" />
+    <path d="m16 16 4 4" />
+  </Icon>
+);
+
+/** The empty icon SLOT — a dashed square, deliberately unlike every filled icon
+ *  in this family, so "nothing chosen yet" never reads as a chosen glyph. */
+export const IconSlotIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="4" y="4" width="16" height="16" rx="3" strokeDasharray="3 2.6" />
+    <path d="M12 9.5v5M9.5 12h5" />
   </Icon>
 );
 

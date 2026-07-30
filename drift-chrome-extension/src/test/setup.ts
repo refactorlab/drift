@@ -26,8 +26,25 @@
 // Setup files run for EVERY test file, including the ones that opt out of jsdom
 // with `// @vitest-environment node` (prDiff, wasi, scanWorker, cli/scan …).
 // There is no `document` there, so both steps are guarded rather than assumed.
+//
+// A third job, same principle — NO TEST TALKS TO THE NETWORK. Node ships a real
+// global `fetch`, so a component that resolves something remotely (the slide
+// icon picker fetches artwork from api.iconify.design) would quietly make real
+// requests from the suite: slow, flaky, and broken on a plane. Everything that
+// legitimately fetches either takes an injected client (IconLibrary's fetchImpl)
+// or stubs the global itself — the handful that do overwrite this before their
+// first call, so the guard costs them nothing. What's left is the accidental
+// case, and this turns it from invisible into obvious.
 import { afterEach } from 'vitest';
 import { cleanup } from '@testing-library/react';
+
+globalThis.fetch = (async (input: RequestInfo | URL) => {
+  throw new Error(
+    `[drift tests] refusing a real network request to ${String(
+      typeof input === 'string' || input instanceof URL ? input : input.url,
+    )} — inject a fake (e.g. new IconLibrary({ fetchImpl })) or stub globalThis.fetch in this test.`,
+  );
+}) as typeof fetch;
 
 afterEach(() => {
   if (typeof document === 'undefined') return;

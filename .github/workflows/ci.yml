@@ -141,11 +141,23 @@ jobs:
       - name: Verify store build is MV3-clean
         run: npm run verify:store
 
-      # Fast by default. The presentation-pipeline e2e runs its light subset
-      # (small real docs) so CI stays quick; the exhaustive battery over the
-      # giant fixtures is an opt-in local run — `DRIFT_E2E_FULL=1 npm test`.
+      # The FULL e2e battery, not the light subset.
+      #
+      # `DRIFT_E2E_FULL=1` widens the render e2e from two small fixtures to the
+      # whole corpus — the 90KB policy handbook and the full booklet included.
+      # That matters because the light pair is not a smaller version of the
+      # corpus, it is a gentler one: its sections never reach the densities where
+      # a layout runs out of room, and the overflows this suite exists to catch
+      # were only ever produced by the big documents. Leaving the flag off meant
+      # the exhaustive check ran on no machine that gates a merge.
+      #
+      # Measured cost of turning it on: ~11s (10s -> 21s), against a job that
+      # already spends minutes compiling the scanner wasm and bundling with vite.
+      # Local runs stay fast — plain `npm test` is still the light subset.
       - name: Test
         run: npm test
+        env:
+          DRIFT_E2E_FULL: '1'
 
   action:
     name: action / build + test

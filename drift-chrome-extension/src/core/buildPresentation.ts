@@ -329,6 +329,10 @@ export function toDeckJson(build: PresentationBuild, source: string): unknown {
       layout: s.layout,
       title: s.title,
       headline: s.headline,
+      // The third text tier. Absent on decks authored before it existed, and a
+      // consumer reading this back has to be able to tell "no subhead" from
+      // "subhead I forgot to serialise" — so it is written even when undefined.
+      subhead: s.subhead,
       bullets: s.bullets,
       iconKeywords: s.iconKeywords,
       headingPath: s.headingPath,

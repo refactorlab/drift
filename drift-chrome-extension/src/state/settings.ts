@@ -94,6 +94,16 @@ export interface Settings {
    *  a full second); 0 turns it off (and speeds up synthesis). See
    *  ttsBatch.sentencePauseMs. */
   deckSentencePauseMs?: number;
+  /** Presentation REBUILD scope — how much of a finished deck a rebuild is allowed
+   *  to re-author when the document has been edited: 'changes' (keep every matched
+   *  slide, re-voice what moved), 'redraw' (also re-write edited sections' slides),
+   *  or 'full' (build the document from scratch). Default 'changes'. See
+   *  core/rebuildPlan.RebuildPolicy. */
+  deckRebuildScope?: 'changes' | 'redraw' | 'full';
+  /** Presentation icons — the icon names most recently picked, newest first.
+   *  Offered at the top of the picker so a deck can hold one visual language
+   *  without hunting the same icon out of 1700 twice. Capped (see IconPicker). */
+  deckRecentIcons?: string[];
 }
 
 export const DEFAULT_SETTINGS: Settings = {

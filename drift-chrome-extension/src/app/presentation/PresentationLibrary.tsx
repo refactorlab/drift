@@ -22,6 +22,10 @@ export interface PresentationLibraryProps {
   decks: DeckIndexEntry[];
   /** The deck currently open in the studio, so its card reads as "Open". */
   currentId: string | null;
+  /** Decks holding edits that were never saved. The card keeps showing the SAVED
+   *  version (that's what it represents) and says so, so "reopen and keep going"
+   *  and "this isn't what's stored" are both visible before you click. */
+  draftIds?: Set<string>;
   /** Disables actions while an open/create is mid-flight. */
   busy?: boolean;
   onNew: () => void;
@@ -57,6 +61,7 @@ function fmtDuration(sec: number): string {
 export function PresentationLibrary({
   decks,
   currentId,
+  draftIds,
   busy = false,
   onNew,
   onOpen,
@@ -74,7 +79,8 @@ export function PresentationLibrary({
         </span>
       </div>
       <p className="pv-library-lede">
-        Every deck you generate is saved here automatically — reopen, replay, or keep editing where you left off.
+        Every deck you generate is kept here — reopen, replay, or keep editing where you left off. Edits you make
+        afterwards are yours to <strong>Save</strong> (or discard); nothing overwrites a deck on its own.
         {decks.length === 0 && ' Start with a new one.'}
       </p>
 
@@ -93,6 +99,7 @@ export function PresentationLibrary({
             key={deck.id}
             deck={deck}
             current={deck.id === currentId}
+            unsaved={!!draftIds?.has(deck.id)}
             busy={busy}
             onOpen={onOpen}
             onPlay={onPlay}
@@ -109,6 +116,7 @@ export function PresentationLibrary({
 function DeckCard({
   deck,
   current,
+  unsaved,
   busy,
   onOpen,
   onPlay,
@@ -118,6 +126,7 @@ function DeckCard({
 }: {
   deck: DeckIndexEntry;
   current: boolean;
+  unsaved: boolean;
   busy: boolean;
   onOpen: (id: string) => void;
   onPlay: (id: string) => void;
@@ -170,6 +179,11 @@ function DeckCard({
         )}
         <span className="pv-deck-duration">{fmtDuration(deck.durationSeconds)}</span>
         {current && <span className="pv-deck-open-badge">Open</span>}
+        {unsaved && (
+          <span className="pv-deck-unsaved-badge" title="Has changes you haven't saved — reopen to Save or discard them">
+            Unsaved
+          </span>
+        )}
         <span className="pv-deck-play" aria-hidden>
           <PlayIcon size={18} />
         </span>

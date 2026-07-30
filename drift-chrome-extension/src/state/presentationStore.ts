@@ -12,7 +12,9 @@
 //     listing never has to load megabytes of audio: `payload` (slides, theme,
 //     transcript, sections, icons+SVG, …), `audio` (the MP3 Blob), `pcm` (the
 //     per-section PCM the narration editor re-voices from — retained only for the
-//     most-recent few decks), and `thumb` (the gallery bitmap).
+//     most-recent few decks), `thumb` (the gallery bitmap), and `draft` (edits
+//     you have NOT saved yet — see DeckDraft; the saved deck only ever changes on
+//     an explicit Save, while the draft keeps in-progress work crash-safe).
 //
 // The PURE helpers (`capIndex`, `pcmKeepIds`, `indexEntryFromPayload`,
 // `defaultDeckTitle`, `upsertIndexEntry`) carry the decisions and unit-test
@@ -39,11 +41,14 @@ export const MAX_DECKS = 24;
 export const MAX_PCM_DECKS = 3;
 
 const DB_NAME = 'drift-presentations';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const PAYLOAD_STORE = 'payload';
 const AUDIO_STORE = 'audio';
 const PCM_STORE = 'pcm';
 const THUMB_STORE = 'thumb';
+/** v2: uncommitted edits, kept OUT of `payload` so the saved deck is only ever
+ *  changed by an explicit Save. See DeckDraft. */
+const DRAFT_STORE = 'draft';
 
 /** Bumped when the payload shape changes so an old record can be spotted. */
 export const DECK_PAYLOAD_VERSION = 1;
@@ -124,12 +129,37 @@ export interface DeckPayload {
   synthParams: DeckSynthParams;
 }
 
+/**
+ * An UNCOMMITTED edit to a saved deck.
+ *
+ * WHY THIS EXISTS: edits used to be written straight into `payload` + the index,
+ * so opening a deck to try a colour or nudge a bullet silently rewrote the saved
+ * deck — there was no way to look without changing. The draft splits the two:
+ * every edit still lands on disk within ~700ms (so a tab switch or a closed side
+ * panel can't lose work), but it lands HERE. The library card, the payload and
+ * `updatedAt` only move when the user presses Save; Discard deletes this row and
+ * the studio reloads the committed payload.
+ *
+ * Only the cheap, meta-level state lives here — the same fields `saveDeckMeta`
+ * commits. Audio-changing work (a narration re-voice) is expensive and explicit,
+ * so it commits directly and clears the draft rather than being staged.
+ */
+export interface DeckDraft {
+  id: string;
+  title: string;
+  slides: TimedSlide[];
+  theme: DeckTheme;
+  updatedAt: number;
+}
+
 /** The full result of opening a deck for the studio. */
 export interface OpenedDeck {
   payload: DeckPayload;
   audio: Blob;
   /** null when the PCM was evicted (older deck) — narration re-voice is then off. */
   pcm: SectionAudio[] | null;
+  /** Unsaved edits staged on top of `payload`, or null when the deck is clean. */
+  draft: DeckDraft | null;
 }
 
 // ── pure helpers (no chrome, no IndexedDB) ───────────────────────────────────
@@ -268,6 +298,7 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(AUDIO_STORE)) db.createObjectStore(AUDIO_STORE);
       if (!db.objectStoreNames.contains(PCM_STORE)) db.createObjectStore(PCM_STORE);
       if (!db.objectStoreNames.contains(THUMB_STORE)) db.createObjectStore(THUMB_STORE);
+      if (!db.objectStoreNames.contains(DRAFT_STORE)) db.createObjectStore(DRAFT_STORE, { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -305,6 +336,12 @@ async function idbGet<T>(storeName: string, key: IDBValidKey): Promise<T | undef
   return result;
 }
 
+async function idbGetAllKeys(storeName: string): Promise<IDBValidKey[]> {
+  const db = await openDb();
+  const t = db.transaction(storeName, 'readonly');
+  return reqToPromise(t.objectStore(storeName).getAllKeys());
+}
+
 async function idbDelete(storeName: string, key: IDBValidKey): Promise<void> {
   const db = await openDb();
   const t = db.transaction(storeName, 'readwrite');
@@ -312,14 +349,49 @@ async function idbDelete(storeName: string, key: IDBValidKey): Promise<void> {
   await txDone(t);
 }
 
-/** Remove every trace of a deck from IndexedDB (payload + audio + pcm + thumb). */
+/** Remove every trace of a deck from IndexedDB (payload + audio + pcm + thumb +
+ *  any uncommitted draft — a draft for a deck that no longer exists is garbage). */
 async function purgeDeckData(id: string): Promise<void> {
   await Promise.all([
     idbDelete(PAYLOAD_STORE, id).catch(() => {}),
     idbDelete(AUDIO_STORE, id).catch(() => {}),
     idbDelete(PCM_STORE, id).catch(() => {}),
     idbDelete(THUMB_STORE, id).catch(() => {}),
+    idbDelete(DRAFT_STORE, id).catch(() => {}),
   ]);
+}
+
+// ── drafts: uncommitted edits ────────────────────────────────────────────────
+
+/** Stage an edit. Cheap and idempotent — the studio calls this on a debounce and
+ *  on unmount; it never touches the index, so the gallery doesn't reshuffle and
+ *  `updatedAt` doesn't move while you're only trying things out. */
+export async function saveDeckDraft(draft: DeckDraft): Promise<void> {
+  await idbPut(DRAFT_STORE, draft);
+}
+
+/** The staged edit for a deck, or null when it's clean (or storage is absent). */
+export async function getDeckDraft(id: string): Promise<DeckDraft | null> {
+  try {
+    return (await idbGet<DeckDraft>(DRAFT_STORE, id)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Throw the staged edit away (Discard, or a Save that just committed it). */
+export async function deleteDeckDraft(id: string): Promise<void> {
+  await idbDelete(DRAFT_STORE, id).catch(() => {});
+}
+
+/** Ids of every deck holding unsaved edits — one read, so the gallery can badge
+ *  the affected cards without loading a single payload. */
+export async function getDraftIds(): Promise<string[]> {
+  try {
+    return (await idbGetAllKeys(DRAFT_STORE)).map(String);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -367,22 +439,36 @@ export async function createDeck(input: {
   return commitIndex(upsertIndexEntry(await getIndex(), entry));
 }
 
-/** Auto-save a content/design/timing edit: rewrite the payload's mutable fields
- *  and refresh the index entry (title, colours, thumbnail, counts, updatedAt).
- *  Never touches the audio store — the MP3 is unchanged by these edits. */
+/** COMMIT a content/design/timing edit: rewrite the payload's mutable fields and
+ *  refresh the index entry (title, colours, thumbnail, counts, updatedAt), then
+ *  drop the draft — what's staged is now what's saved. Never touches the audio
+ *  store; the MP3 is unchanged by these edits. Only ever called for an explicit
+ *  Save (or a re-voice, which is itself explicit) — see {@link saveDeckDraft}. */
 export async function saveDeckMeta(input: {
   id: string;
   title: string;
   slides: TimedSlide[];
   theme: DeckTheme;
   thumbnail?: string;
+  /** Artwork the deck has picked up since it was built (the icon picker resolves
+   *  live, without a rebuild). Committed alongside the slides so reopening it —
+   *  offline included — draws the icons the user chose rather than re-fetching
+   *  them. Merged, never replaced: a keyword the build resolved keeps its icon
+   *  even if this save doesn't mention it. */
+  icons?: Array<[string, ResolvedIcon | null]>;
 }): Promise<DeckIndexEntry[]> {
   const now = Date.now();
   const payload = await idbGet<DeckPayload>(PAYLOAD_STORE, input.id);
   if (!payload) return getIndex();
-  const next: DeckPayload = { ...payload, slides: input.slides, theme: input.theme };
+  const next: DeckPayload = {
+    ...payload,
+    slides: input.slides,
+    theme: input.theme,
+    icons: input.icons ? [...new Map([...payload.icons, ...input.icons])] : payload.icons,
+  };
   await idbPut(PAYLOAD_STORE, next);
   if (input.thumbnail !== undefined) await idbPut(THUMB_STORE, input.thumbnail, input.id);
+  await deleteDeckDraft(input.id);
   const entries = await getIndex();
   const prev = entries.find((e) => e.id === input.id);
   if (!prev) return entries;
@@ -396,6 +482,18 @@ export async function saveDeckMeta(input: {
     thumbnail: input.thumbnail ?? prev.thumbnail,
   };
   return commitIndex(upsertIndexEntry(entries, entry));
+}
+
+/** Backfill a deck's gallery bitmap once the icons have rasterised. Deliberately
+ *  NOT a save: it writes only the derived thumbnail, leaves the payload and any
+ *  draft alone, and does not move `updatedAt` — merely opening an old deck must
+ *  not reshuffle the gallery or claim you edited it. */
+export async function saveDeckThumbnail(id: string, thumbnail: string): Promise<DeckIndexEntry[]> {
+  const entries = await getIndex();
+  const prev = entries.find((e) => e.id === id);
+  if (!prev) return entries;
+  await idbPut(THUMB_STORE, thumbnail, id);
+  return commitIndex(entries.map((e) => (e.id === id ? { ...e, thumbnail } : e)));
 }
 
 /** Auto-save after a narration re-voice: the MP3, PCM and audio-derived payload
@@ -425,6 +523,9 @@ export async function saveDeckAudio(input: {
   await idbPut(PAYLOAD_STORE, next);
   await idbPut(AUDIO_STORE, input.audio, input.id);
   if (input.thumbnail !== undefined) await idbPut(THUMB_STORE, input.thumbnail, input.id);
+  // A re-voice is an explicit, expensive act performed on the state you can see:
+  // it commits that state, so nothing is left staged behind the new audio.
+  await deleteDeckDraft(input.id);
   const hasPcm = !!(input.pcm && input.pcm.length);
   if (hasPcm) await idbPut(PCM_STORE, input.pcm, input.id);
   else await idbDelete(PCM_STORE, input.id).catch(() => {});
@@ -443,12 +544,65 @@ export async function saveDeckAudio(input: {
   return commitIndex(upsertIndexEntry(entries, entry));
 }
 
+/**
+ * Commit an incremental REBUILD of an existing deck.
+ *
+ * Between {@link saveDeckMeta} (design/timing edits — payload fields only) and
+ * {@link createDeck} (a brand-new deck) there was no way to save the one thing a
+ * rebuild produces: a deck whose SOURCE, sections, slides, transcript and audio
+ * all moved at once, while it stays the same library entry the user has been
+ * working on. Writing it as a new deck would clone the card and orphan the
+ * original; writing it through the audio path would leave `source` and `sections`
+ * describing the document as it was BEFORE the edit — so the next rebuild would
+ * diff against the wrong text and re-write the whole deck.
+ *
+ * So the payload is replaced WHOLESALE (it is regenerated by `buildToPayload`
+ * from the new build) with two facts carried over from the row it replaces: the
+ * deck's `createdAt`, because a rebuild is not a new deck, and its title, unless
+ * the caller passes a new one. Like a re-voice, this is an explicit, expensive act
+ * performed on the state you can see, so it COMMITS and clears the draft.
+ */
+export async function saveDeckRebuild(input: {
+  payload: DeckPayload;
+  title?: string;
+  audio: Blob;
+  pcm: SectionAudio[] | null;
+  thumbnail?: string;
+}): Promise<DeckIndexEntry[]> {
+  const now = Date.now();
+  const { payload, audio, pcm, thumbnail } = input;
+  await idbPut(PAYLOAD_STORE, payload);
+  await idbPut(AUDIO_STORE, audio, payload.id);
+  if (thumbnail !== undefined) await idbPut(THUMB_STORE, thumbnail, payload.id);
+  const hasPcm = !!(pcm && pcm.length);
+  if (hasPcm) await idbPut(PCM_STORE, pcm, payload.id);
+  else await idbDelete(PCM_STORE, payload.id).catch(() => {});
+  await deleteDeckDraft(payload.id);
+  const entries = await getIndex();
+  const prev = entries.find((e) => e.id === payload.id);
+  const entry = indexEntryFromPayload(payload, {
+    title: input.title ?? prev?.title ?? defaultDeckTitle(payload.source, payload.slides),
+    createdAt: prev?.createdAt ?? now,
+    updatedAt: now,
+    thumbnail: thumbnail ?? prev?.thumbnail,
+    hasPcm,
+  });
+  return commitIndex(upsertIndexEntry(entries, entry));
+}
+
 /** Rename a deck. Title lives only in the index; keep the deck's position (a
  *  rename is not an edit, so updatedAt is left untouched). */
 export async function renameDeck(id: string, title: string): Promise<DeckIndexEntry[]> {
   const entries = await getIndex();
   if (!entries.some((e) => e.id === id)) return entries;
-  const next = entries.map((e) => (e.id === id ? { ...e, title: title.trim() || e.title } : e));
+  const clean = title.trim();
+  const next = entries.map((e) => (e.id === id ? { ...e, title: clean || e.title } : e));
+  // Carry the new name into any staged edit, or resuming that draft would quietly
+  // undo the rename.
+  if (clean) {
+    const draft = await getDeckDraft(id);
+    if (draft) await saveDeckDraft({ ...draft, title: clean });
+  }
   return commitIndex(next);
 }
 
@@ -463,16 +617,20 @@ export async function deleteDeck(id: string): Promise<DeckIndexEntry[]> {
 }
 
 /** Duplicate a deck as a new library entry (a manual "branch"). Copies payload +
- *  audio + pcm + thumbnail under a fresh id. Does NOT change the current deck. */
+ *  audio + pcm + thumbnail — and any staged draft, so a copy of a deck you're
+ *  mid-edit on is a copy of what you can SEE — under a fresh id. Does NOT change
+ *  the current deck. */
 export async function duplicateDeck(id: string, title: string): Promise<DeckIndexEntry[]> {
   const payload = await idbGet<DeckPayload>(PAYLOAD_STORE, id);
   const audio = await idbGet<Blob>(AUDIO_STORE, id);
   if (!payload || !audio) return getIndex();
   const pcm = (await idbGet<SectionAudio[]>(PCM_STORE, id)) ?? null;
   const thumbnail = await idbGet<string>(THUMB_STORE, id);
+  const draft = await getDeckDraft(id);
   const now = Date.now();
   const copy: DeckPayload = { ...payload, id: newDeckId() };
   await idbPut(PAYLOAD_STORE, copy);
+  if (draft) await saveDeckDraft({ ...draft, id: copy.id, title });
   await idbPut(AUDIO_STORE, audio, copy.id);
   if (thumbnail) await idbPut(THUMB_STORE, thumbnail, copy.id);
   const hasPcm = !!(pcm && pcm.length);
@@ -481,12 +639,15 @@ export async function duplicateDeck(id: string, title: string): Promise<DeckInde
   return commitIndex(upsertIndexEntry(await getIndex(), entry));
 }
 
-/** Load a deck for the studio: payload + MP3 (+ PCM when still retained). Returns
- *  null if the payload or audio is missing (a partially-purged / corrupt row). */
+/** Load a deck for the studio: payload + MP3 (+ PCM when still retained), plus
+ *  any staged draft so the studio can reopen exactly where you left off — with
+ *  those edits still marked unsaved. Returns null if the payload or audio is
+ *  missing (a partially-purged / corrupt row). */
 export async function openDeck(id: string): Promise<OpenedDeck | null> {
   const payload = await idbGet<DeckPayload>(PAYLOAD_STORE, id);
   const audio = await idbGet<Blob>(AUDIO_STORE, id);
   if (!payload || !audio) return null;
   const pcm = (await idbGet<SectionAudio[]>(PCM_STORE, id)) ?? null;
-  return { payload, audio, pcm };
+  const draft = await getDeckDraft(id);
+  return { payload, audio, pcm, draft };
 }

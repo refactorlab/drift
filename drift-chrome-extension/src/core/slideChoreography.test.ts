@@ -5,6 +5,7 @@ import {
   cueBullet,
   cueLink,
   CUE_HEADLINE,
+  CUE_RULE,
   CUE_TITLE,
   distributeCues,
   localiseSegments,
@@ -232,6 +233,152 @@ describe('buildSlideCues — tier 2, matched', () => {
     expect(cues.mode).toBe('matched');
     expect(cues.at[cueBullet(0)]).toBeLessThan(4);
     expect(cues.at[cueBullet(1)]).toBeGreaterThanOrEqual(4);
+  });
+
+  it('times a match at its own WORD, not at the start of the sentence holding it', () => {
+    // The matching words sit at the very END of a 10-second sentence. Snapping to
+    // the segment's start would draw the point ~8s before it is spoken.
+    const transcript = transcriptOf([
+      { raw: 'There is a long preamble here about nothing in particular, and only then do we mention tenant batching. ', start: 0, end: 10 },
+      { raw: 'Unrelated closing remark.', start: 10, end: 12 },
+    ]);
+    const cues = buildSlideCues(
+      slideOf({
+        bullets: ['Tenant batching, everywhere'],
+        sourceText: transcript.map((s) => s.raw).join(''),
+        segmentIndices: [0, 1],
+        end: 12,
+      }),
+      transcript,
+    );
+    expect(cues.mode).toBe('matched');
+    // Late in the FIRST segment — inside the sentence that speaks it, near its tail.
+    expect(cues.at[cueBullet(0)]).toBeGreaterThan(7);
+    expect(cues.at[cueBullet(0)]).toBeLessThanOrEqual(10);
+  });
+
+  it('never times a match before the slide has begun', () => {
+    const transcript = transcriptOf([{ raw: 'Tenant batching reduces round trips.', start: 20, end: 24 }]);
+    const cues = buildSlideCues(
+      slideOf({
+        bullets: ['Batching tenants cuts round trips'],
+        sourceText: transcript[0].raw,
+        segmentIndices: [0],
+        start: 20,
+        end: 24,
+      }),
+      transcript,
+    );
+    expect(cues.at[cueBullet(0)]).toBeGreaterThanOrEqual(20);
+  });
+});
+
+// ── The header's beat ────────────────────────────────────────────────────────
+//
+// The defect these guard: the first point of a slide arriving on the slide's own
+// entrance frame, so title + headline + rule + point all appeared at once and the
+// choreography was invisible for the element that establishes it. See HEADER_BEAT.
+
+describe('buildSlideCues — the header gets its beat before the first point', () => {
+  const HEADER = { title: 'A title for the slide', headline: 'A sentence that frames it.' };
+
+  it('holds a DISTRIBUTED first point off the slide entrance', () => {
+    const transcript = transcriptOf([{ raw: 'Entirely unrelated narration about weather.', start: 4, end: 20 }]);
+    const cues = buildSlideCues(
+      slideOf({ ...HEADER, bullets: ['Kubernetes ingress', 'Postgres replication'], segmentIndices: [0], start: 4, end: 20 }),
+      transcript,
+    );
+    expect(cues.at[cueBullet(0)]).toBeGreaterThan(cues.at[CUE_TITLE]);
+    expect(cues.at[cueBullet(0)]).toBeGreaterThanOrEqual(cues.at[CUE_RULE] + MIN_CUE_GAP);
+  });
+
+  it('holds an ANCHORED first point whose words open the narration — by the MINIMUM', () => {
+    // The point's own words ARE the first thing said, so there is no "correct" answer:
+    // nothing can be drawn before the slide exists. Evidence is a fact and the
+    // header's lags are invented, so the fact is nudged by as little as possible —
+    // ENTRANCE_BEAT, enough to read as a second event and no more.
+    const transcript = transcriptOf([
+      { raw: 'Rotate the encryption keys often. ', start: 0, end: 3 },
+      { raw: 'Audit privileged sessions continuously.', start: 3, end: 6 },
+    ]);
+    const cues = buildSlideCues(
+      slideOf({
+        ...HEADER,
+        bullets: ['Rotate the encryption keys often', 'Audit privileged sessions continuously'],
+        sourceText: transcript.map((s) => s.raw).join(''),
+        segmentIndices: [0, 1],
+        end: 6,
+      }),
+      transcript,
+    );
+    expect(cues.mode).toBe('anchored');
+    expect(cues.at[cueBullet(0)]).toBeCloseTo(MIN_CUE_GAP, 2);
+    // …and the point it precedes is untouched: the beat is a floor, not a shift.
+    expect(cues.at[cueBullet(1)]).toBeCloseTo(3, 1);
+  });
+
+  it('leaves an ANCHORED point that is already clear of the entrance EXACTLY where it is', () => {
+    // The common case, and the one that must not be touched at all: the heading is
+    // spoken first, so the point's own words start seconds in. A floor that moved this
+    // would be trading measured sync for polish, which is the wrong trade.
+    const transcript = transcriptOf([
+      { raw: 'Security posture, in three parts. ', start: 0, end: 4 },
+      { raw: 'Rotate the encryption keys often.', start: 4, end: 7 },
+    ]);
+    const cues = buildSlideCues(
+      slideOf({
+        ...HEADER,
+        bullets: ['Rotate the encryption keys often'],
+        sourceText: transcript.map((s) => s.raw).join(''),
+        segmentIndices: [0, 1],
+        end: 7,
+      }),
+      transcript,
+    );
+    expect(cues.mode).toBe('anchored');
+    expect(cues.at[cueBullet(0)]).toBeCloseTo(4, 2);
+  });
+
+  it('gives a GUESS the whole header beat, but evidence only the minimum', () => {
+    // The two floors, side by side on the same slide shape: the distributed cue has no
+    // fact behind it, so it waits for the header; the anchored one has, so it does not.
+    const words = transcriptOf([{ raw: 'Rotate the encryption keys often.', start: 0, end: 12 }]);
+    const anchored = buildSlideCues(
+      slideOf({ ...HEADER, bullets: ['Rotate the encryption keys often'], sourceText: words[0].raw, segmentIndices: [0], end: 12 }),
+      words,
+    );
+    const guessed = buildSlideCues(
+      slideOf({ ...HEADER, bullets: ['Zzz unrelated qqq wording'], segmentIndices: [0], end: 12 }),
+      words,
+    );
+    expect(anchored.cues.find((c) => c.key === cueBullet(0))?.source).toBe('anchored');
+    expect(guessed.cues.find((c) => c.key === cueBullet(0))?.source).toBe('distributed');
+    expect(guessed.at[cueBullet(0)]).toBeGreaterThan(anchored.at[cueBullet(0)]);
+  });
+
+  it('waits only for the tiers the slide HAS', () => {
+    const transcript = transcriptOf([{ raw: 'Unrelated narration.', start: 0, end: 20 }]);
+    const bare = buildSlideCues(slideOf({ bullets: ['Alpha alpha alpha'], segmentIndices: [0], end: 20 }), transcript);
+    const full = buildSlideCues(
+      slideOf({ ...HEADER, subhead: 'And a quieter line.', bullets: ['Alpha alpha alpha'], segmentIndices: [0], end: 20 }),
+      transcript,
+    );
+    // No header at all: the points ARE the slide, so nothing is waited for.
+    expect(bare.at[cueBullet(0)]).toBe(0);
+    expect(full.at[cueBullet(0)]).toBeGreaterThan(bare.at[cueBullet(0)]);
+  });
+
+  it('is bounded by a share of the window, so a short slide still shows everything', () => {
+    const transcript = transcriptOf([{ raw: 'Unrelated.', start: 0, end: 1 }]);
+    const cues = buildSlideCues(
+      slideOf({ ...HEADER, subhead: 'Quiet line.', bullets: ['Alpha alpha', 'Bravo bravo'], segmentIndices: [0], end: 1 }),
+      transcript,
+    );
+    // The beat cannot eat the whole slide: every cue is still inside the window.
+    for (const i of [0, 1]) {
+      expect(cues.at[cueBullet(i)]).toBeGreaterThanOrEqual(0);
+      expect(cues.at[cueBullet(i)]).toBeLessThanOrEqual(1);
+    }
   });
 });
 

@@ -94,8 +94,6 @@ export interface VisualStyle {
   surfaceStroke: number;
 
   stroke: StrokeKind;
-  /** Uppercase the small eyebrow labels? Print styles do; soft styles don't. */
-  upperLabels: boolean;
   /** Title weight — the sketch styles read better a notch lighter. */
   titleWeight: number;
   /** Film grain over the whole frame, 0–1. Sells the print/paper styles. */
@@ -155,7 +153,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.04,
     surfaceStroke: 0.1,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 900,
     grain: 0,
     transition: 'fade-zoom',
@@ -178,7 +175,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.03,
     surfaceStroke: 0.14,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 800,
     grain: 0,
     transition: 'slide-left',
@@ -201,7 +197,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.02,
     surfaceStroke: 0.55,
     stroke: 'sketch',
-    upperLabels: false,
     titleWeight: 700,
     grain: 0.03,
     transition: 'slide-up',
@@ -224,7 +219,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.05,
     surfaceStroke: 0.3,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 700,
     grain: 0.04,
     transition: 'wipe-right',
@@ -247,7 +241,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.07,
     surfaceStroke: 0.28,
     stroke: 'bold',
-    upperLabels: false,
     titleWeight: 800,
     grain: 0,
     transition: 'zoom-in',
@@ -270,7 +263,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0,
     surfaceStroke: 0,
     stroke: 'sketch',
-    upperLabels: false,
     titleWeight: 700,
     grain: 0.07,
     transition: 'fade-zoom',
@@ -293,7 +285,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.06,
     surfaceStroke: 0.35,
     stroke: 'bold',
-    upperLabels: true,
     titleWeight: 900,
     grain: 0.1,
     transition: 'push-left',
@@ -316,7 +307,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.05,
     surfaceStroke: 0.32,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 700,
     grain: 0.12,
     transition: 'page-turn',
@@ -339,7 +329,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 1,
     surfaceStroke: 0,
     stroke: 'none',
-    upperLabels: false,
     titleWeight: 800,
     grain: 0.05,
     transition: 'card-flip',
@@ -362,7 +351,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.06,
     surfaceStroke: 0.4,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 900,
     grain: 0.03,
     transition: 'iris',
@@ -385,7 +373,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.05,
     surfaceStroke: 0.35,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 700,
     grain: 0.06,
     transition: 'blinds',
@@ -408,7 +395,6 @@ export const VISUAL_STYLES: VisualStyle[] = [
     surfaceFill: 0.05,
     surfaceStroke: 0.12,
     stroke: 'clean',
-    upperLabels: true,
     titleWeight: 900,
     grain: 0.02,
     transition: 'slide-up',
