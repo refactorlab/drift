@@ -103,8 +103,10 @@ export function payloadToBuild(
 }
 
 /** Full hydration for the studio: the reconstructed build, the working slides
- *  (the edited copy, NOT the as-built one), the theme, and the builder inputs. */
-export function hydrateDeck(opened: OpenedDeck): HydratedDeck {
+ *  (the edited copy, NOT the as-built one), the theme, and the builder inputs.
+ *  Takes only the SAVED parts of an OpenedDeck — applying an unsaved draft on top
+ *  is the studio's call, not this decoder's. */
+export function hydrateDeck(opened: Pick<OpenedDeck, 'payload' | 'audio' | 'pcm'>): HydratedDeck {
   const { payload, audio, pcm } = opened;
   return {
     build: payloadToBuild(payload, audio, pcm),

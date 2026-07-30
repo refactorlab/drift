@@ -290,18 +290,26 @@ describe('StyleKit — the shape language really changes per style', () => {
     expect(floating.calls.some((c) => c.method === 'fillText')).toBe(true);
   });
 
-  it('uppercases eyebrow labels only in the styles that ask for it', () => {
-    // data-focus is the layout with an eyebrow. It used to call .toUpperCase()
-    // directly, which meant the style's `upperLabels` was decorative — a layout
-    // that had escaped the kit, and invisible until this compared two styles.
-    const textIn = (styleId: string) => {
+  // CASE IS THE AUTHOR'S. This test used to assert the opposite — that nine of the
+  // thirteen styles upper-cased the subhead, via `upperLabels`. The treatment was
+  // defensible; making mixed case UNREACHABLE was not. An author who types "only if we
+  // type it here should it be CAPITALIZED" got it shouted back with no setting anywhere
+  // that said otherwise, so the field lied about what it does. A style expresses itself
+  // through the stack, the weight and the colour it already owns; it does not get to
+  // overrule the words. What is asserted now is the inverse of what was.
+  it('draws the SUBHEAD exactly as it was typed, in every style', () => {
+    const textIn = (styleId: string, subhead: string) => {
       const theme = applyVisualStyle(DEFAULT_THEME, getVisualStyle(styleId));
       const f = fakeContext();
-      renderFrame(f.ctx, [slide({ layout: 'data-focus', headline: 'quarterly revenue' })], 5, assets(theme));
+      renderFrame(f.ctx, [slide({ layout: 'data-focus', subhead })], 5, assets(theme));
       return f.calls.filter((c) => c.method === 'fillText').map((c) => String(c.args[0]));
     };
-    expect(textIn('retro-print')).toContain('QUARTERLY REVENUE'); // upperLabels: true
-    expect(textIn('kawaii')).toContain('quarterly revenue'); // upperLabels: false
+    for (const styleId of ['retro-print', 'kawaii', 'brutalist', 'editorial']) {
+      // Mixed case stays mixed…
+      expect(textIn(styleId, 'quarterly revenue'), styleId).toContain('quarterly revenue');
+      // …and caps stay caps, which is how the author asks for them.
+      expect(textIn(styleId, 'QUARTERLY REVENUE'), styleId).toContain('QUARTERLY REVENUE');
+    }
   });
 });
 

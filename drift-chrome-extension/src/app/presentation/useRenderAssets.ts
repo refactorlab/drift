@@ -10,6 +10,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { rasterizeIcons, type ResolvedIcon } from '../../core/slideIcons';
+import { parseIconVectors } from '../../core/iconVector';
 import type { RenderAssets, DecodedSlideImage } from '../../core/slideRender';
 import type { DeckTheme } from '../../core/slideTheme';
 
@@ -204,6 +205,65 @@ export function useDecodedSlideImages(images: SlideImageRef[]): Map<string, Deco
 }
 
 /**
+ * Decode the deck's PER-SLIDE logo marks, keyed by their data URI.
+ *
+ * Keyed by URI and not by slide index on purpose: several slides commonly carry
+ * the same partner mark, and one decode should serve them all — which also means
+ * moving, duplicating or reordering slides costs nothing. Deduped before decoding
+ * for the same reason.
+ *
+ * A plain `<img>` decode is right here (unlike a placed image): a brand mark is a
+ * still, so there are no GIF frames to pull apart.
+ */
+export function useDecodedLogos(uris: (string | null | undefined)[]): Map<string, HTMLImageElement> {
+  const [map, setMap] = useState<Map<string, HTMLImageElement>>(new Map());
+  const unique = useMemo(
+    () => [...new Set(uris.filter((u): u is string => !!u))].sort(),
+    [uris],
+  );
+  // Content key, not array identity — the same render-loop guard the icon set and
+  // the placed images use. A parent that rebuilds the list every pass must not
+  // re-decode every pass.
+  const key = unique.map((u) => `${u.length}:${u.slice(0, 48)}`).join('|');
+  const listRef = useRef(unique);
+  listRef.current = unique;
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list.length) {
+      setMap((prev) => (prev.size ? new Map() : prev));
+      return;
+    }
+    let live = true;
+    const next = new Map<string, HTMLImageElement>();
+    let pending = list.length;
+    const settle = () => {
+      // One batched swap, so the previous map's bitmaps stay on screen until the
+      // new set is ready and no slide's mark blinks out mid-decode.
+      if (live && pending === 0) setMap(next);
+    };
+    for (const uri of list) {
+      const el = new Image();
+      el.onload = () => {
+        next.set(uri, el);
+        pending -= 1;
+        settle();
+      };
+      el.onerror = () => {
+        pending -= 1;
+        settle();
+      };
+      el.src = uri;
+    }
+    return () => {
+      live = false;
+    };
+  }, [key]);
+
+  return map;
+}
+
+/**
  * Build the renderer's asset bundle.
  *
  * The returned object's identity CHANGES whenever anything visual changes —
@@ -217,11 +277,15 @@ export function useRenderAssets(
   icons: Map<string, ResolvedIcon | null>,
   theme: DeckTheme,
   slideImages: SlideImageRef[] = [],
+  /** Every per-slide logo data URI in the deck (`overrides.logoImage`). Defaults to
+   *  none, so a caller that has no per-slide marks is unaffected. */
+  slideLogoUris: (string | null | undefined)[] = [],
 ): RenderAssets {
   const [bitmaps, setBitmaps] = useState<Map<string, HTMLImageElement>>(new Map());
   const logo = useDecodedImage(theme.logoImage);
   const background = useDecodedImage(theme.backgroundImage);
   const decodedSlideImages = useDecodedSlideImages(slideImages);
+  const decodedSlideLogos = useDecodedLogos(slideLogoUris);
 
   // Key the work on the icon set's CONTENTS, never on the Map's identity.
   //
@@ -249,8 +313,26 @@ export function useRenderAssets(
     };
   }, [iconKey, theme.accent]);
 
+  // THE PREFERRED ROUTE: the same resolved SVG, parsed into geometry the renderer
+  // strokes directly (core/iconVector.ts). A `useMemo` and not a `useState` +
+  // effect like the rasteriser above, because this is pure, synchronous and
+  // cheap — there is no image to decode, which is most of the point.
+  //
+  // Note what it is NOT keyed on: `theme.accent`. Colour is applied per draw now,
+  // so dragging the accent picker re-renders the stage without re-parsing (or, as
+  // the bitmaps must, re-decoding) a single icon.
+  const iconVectors = useMemo(() => parseIconVectors(iconsRef.current), [iconKey]);
+
   return useMemo(
-    () => ({ theme, icons: bitmaps, logo, background, slideImages: decodedSlideImages }),
-    [theme, bitmaps, logo, background, decodedSlideImages],
+    () => ({
+      theme,
+      icons: bitmaps,
+      iconVectors,
+      logo,
+      background,
+      slideImages: decodedSlideImages,
+      slideLogos: decodedSlideLogos,
+    }),
+    [theme, bitmaps, iconVectors, logo, background, decodedSlideImages, decodedSlideLogos],
   );
 }

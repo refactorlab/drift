@@ -57,6 +57,10 @@ export type CueSource = 'anchored' | 'matched' | 'distributed' | 'stagger';
 export const CUE_TITLE = 'title';
 export const CUE_HEADLINE = 'headline';
 export const CUE_RULE = 'rule';
+/** The third text tier. Its own cue, not the headline's: the two are separate
+ *  statements on screen, so landing them together would defeat the hierarchy
+ *  they exist to draw. */
+export const CUE_SUBHEAD = 'subhead';
 /** The nth bullet — and everything drawn with it: its card, icon, and number. */
 export const cueBullet = (i: number): string => `bullet:${i}`;
 /** The connector BETWEEN bullet i and i+1 (process-flow's arrows). */
@@ -92,6 +96,73 @@ export const MIN_CUE_GAP = 0.28;
 /** The headline trails the title by a beat so the slide doesn't arrive as a wall. */
 const HEADLINE_LAG = 0.14;
 const RULE_LAG = 0.3;
+/** The subhead lands after the rule that separates it from the headline, so the
+ *  header assembles in the order the eye reads it. */
+const SUBHEAD_LAG = 0.42;
+
+// ── NO POINT LANDS ON THE SLIDE'S ENTRANCE FRAME ─────────────────────────────
+//
+// A slide is a header and its points, and the header is what the narration is
+// SAYING when the slide arrives — its title names the slide and its headline
+// frames it. The points come after. Three of the four tiers above did not model
+// that, and all three failed the same way, on the FIRST point:
+//
+//   • distributed  `distributeCues` returns SLOT STARTS, so cue 0 is literally
+//                  `lo`. Every unmatched slide drew its first point on the frame
+//                  the slide itself appeared on.
+//   • matched      snapped to `segment.start`, and a first point matched to the
+//                  OPENING sentence therefore also landed on `lo`.
+//   • stagger      the renderer's fallback rhythm is keyed off an ordinal each
+//                  layout passes by hand, and half of them pass 0 for the first
+//                  point — which IS the slide's own entrance spring.
+//
+// The visible result is the same in all three: title, headline, rule and first
+// point arrive together, so the slide "comes in" as a wall and the choreography is
+// invisible for exactly the element that establishes it. Points 2..n were fine,
+// which is what made it read as "the first bullet is broken".
+//
+// ── WHY THERE ARE TWO FLOORS AND NOT ONE ────────────────────────────────────
+//
+// The obvious fix — hold every first point until the header has assembled — is
+// wrong in one specific way, and the way matters. `repairCues` borrows time
+// LEFTWARD precisely so an element is never drawn AFTER its own words. The header's
+// cues, meanwhile, are not evidence at all: CUE_TITLE is `lo` and the others are
+// fixed lags. So a single floor moves a measured FACT (the point's offset in the
+// narration) to make room for an INVENTED lag. That is the wrong way round.
+//
+// But honouring the evidence alone does not finish the job either: two events less
+// than ~0.2s apart are not read as two events. A point whose words genuinely begin
+// 0.15s into the slide, drawn at 0.15s, is the same wall — so "exact" and "visibly
+// choreographed" are not in conflict here, they are just at different scales.
+//
+// Hence a floor sized to the CONFIDENCE of the cue:
+//
+//   evidence (anchored, matched) → ENTRANCE_BEAT. The smallest separation that
+//     reads as a second event. Only bites when the evidence itself put the point on
+//     the entrance frame, and distorts it by at most that much; every cue already
+//     later than this keeps its own time exactly.
+//
+//   a guess (distributed) → HEADER_BEAT, the whole header. There is no fact to
+//     override, so the points are paced across the window they actually own, and
+//     the header gets the beat the reader needs to take it in.
+//
+// Both are bounded by a share of the slide's own window, so a 1.5-second slide is
+// not crushed by a beat sized for a 30-second one. And both are FLOORS, not
+// offsets: nothing that was already correct moves.
+
+/** The beat the header itself occupies before its content may begin: the last
+ *  tier's lag plus the gap that separates two cues. Applied to cues with no
+ *  narration evidence behind them. */
+const HEADER_BEAT = SUBHEAD_LAG + MIN_CUE_GAP;
+/** The floor for an EVIDENCE-BACKED cue: just enough that the point reads as its
+ *  own event rather than as part of the slide's entrance. Deliberately the same
+ *  MIN_CUE_GAP that separates two neighbouring cues — the slide's arrival is an
+ *  event like any other, so the point clears it by the same margin. */
+const ENTRANCE_BEAT = MIN_CUE_GAP;
+/** No slide gives up more than this share of its window to either beat. On a long
+ *  slide the guess beat is the fixed 0.7s; on a 2-second one it is 0.4s, which
+ *  still separates the two events without leaving the points nowhere to go. */
+const HEADER_BEAT_MAX_SHARE = 0.2;
 /** Below this normalised length a bullet prefix is too generic to anchor on
  *  ("the api" would match anywhere), so we drop to the matcher instead. */
 const MIN_PROBE_CHARS = 10;
@@ -246,8 +317,28 @@ function anchorBullet(
   return at == null ? null : { at, offset: found + probe.length };
 }
 
-/** Tier 2 — fuzzy. The segment whose words overlap the bullet's the most. */
-function matchBullet(bullet: string, segments: LocalSegment[], minStart: number): Resolved | null {
+/**
+ * Tier 2 — fuzzy. The segment whose words overlap the bullet's the most, timed at
+ * the FIRST of those words rather than at the segment's start.
+ *
+ * The sub-segment offset is not a refinement, it is what keeps the tier honest at
+ * the two ends of a slide. A sentence segment runs 3–5 seconds, so snapping to
+ * `seg.start` put a paraphrase of the sentence's TAIL up to five seconds early —
+ * and when the winning segment was the slide's OPENING one, `seg.start` IS the
+ * slide's start, so the point was drawn on the slide's entrance frame. Reading the
+ * clock at the matched word instead uses the same interpolation the anchor tier
+ * does, bounded by the same segment, so the cue can only ever land inside the
+ * sentence that talks about this point.
+ */
+function matchBullet(
+  bullet: string,
+  segments: LocalSegment[],
+  minStart: number,
+  /** The slide-local normalised narration + its offset map, so a match can be
+   *  timed at its own word. Shared with the anchor tier — one fold, one map. */
+  norm: string,
+  map: number[],
+): Resolved | null {
   const words = contentWords(bullet);
   if (!words.length) return null;
   const wanted = new Set(words);
@@ -256,15 +347,56 @@ function matchBullet(bullet: string, segments: LocalSegment[], minStart: number)
   for (const seg of segments) {
     // Only look forward: same monotonicity argument as the anchor tier.
     if (seg.end < minStart) continue;
-    const have = new Set(contentWords(seg.text));
+    const have = contentWords(seg.text);
+    const haveSet = new Set(have);
     let hits = 0;
-    for (const w of wanted) if (have.has(w)) hits++;
+    for (const w of wanted) if (haveSet.has(w)) hits++;
     const score = hits / wanted.size;
     if (score >= MATCH_THRESHOLD && (!best || score > best.confidence)) {
-      best = { at: Math.max(seg.start, minStart), source: 'matched', confidence: ms(score) };
+      best = {
+        at: Math.max(wordTime(seg, wanted, norm, map) ?? seg.start, minStart),
+        source: 'matched',
+        confidence: ms(score),
+      };
     }
   }
   return best;
+}
+
+/**
+ * When the first of `wanted`'s words is spoken inside `seg` — or null when none of
+ * them can be located, in which case the caller keeps the segment's start.
+ *
+ * Searches the segment's own slice of the normalised narration, so the offset it
+ * finds is a real offset in the string the transcript partitions and
+ * {@link timeAtOffset} can price it. Whole-word matching (the padded haystack)
+ * matters: without it "care" would be found inside "carefully" ten words earlier
+ * and the cue would jump backwards inside its own sentence.
+ */
+function wordTime(seg: LocalSegment, wanted: Set<string>, norm: string, map: number[]): number | null {
+  // The segment's range in the ORIGINAL string maps to a range in the normalised
+  // one; walk the map rather than re-folding the segment, so the two views cannot
+  // disagree about where a character is.
+  let lo = -1;
+  let hi = -1;
+  for (let i = 0; i < map.length; i++) {
+    if (map[i] < seg.from) continue;
+    if (map[i] >= seg.to) break;
+    if (lo < 0) lo = i;
+    hi = i;
+  }
+  if (lo < 0) return null;
+  const slice = ` ${norm.slice(lo, hi + 1)} `;
+  let first = Infinity;
+  for (const w of wanted) {
+    const found = slice.indexOf(` ${w} `);
+    if (found >= 0) first = Math.min(first, found);
+  }
+  if (!Number.isFinite(first)) return null;
+  // `first` is the index of the SPACE before the word in the padded slice, so the
+  // word's own first character is at `first + 1` there — and the pad shifted
+  // everything by one, so it is at `lo + first` in `norm`. The two offsets cancel.
+  return timeAtOffset([seg], map[lo + first] ?? seg.from);
 }
 
 /** Tier 3 — pace the cues evenly across a window. Used both as the per-bullet
@@ -345,9 +477,64 @@ export interface ChoreographyOptions {
   mode?: 'narration' | 'distributed';
 }
 
-/** The slide fields choreography needs — kept structural so tests need no deck. */
+/** The slide fields choreography needs — kept structural so tests need no deck.
+ *
+ *  The three TEXT TIERS are here for {@link headerBeat}: how long the header takes
+ *  to assemble depends on which of them the slide actually has, and guessing "all
+ *  three" would hold the points back on a title-only slide for a beat that never
+ *  happens. They are optional so a caller with only bullets still type-checks. */
 export type ChoreographableSlide = Pick<Slide, 'bullets' | 'sourceText'> &
+  Partial<Pick<Slide, 'title' | 'headline' | 'subhead'>> &
   Pick<SectionTiming, 'start' | 'end' | 'segmentIndices' | 'narrated'>;
+
+/**
+ * The moment the slide's header has finished arriving — the earliest a GUESSED point
+ * cue may be drawn without reading as part of the entrance.
+ *
+ * Derived from the tiers that are actually present, so it is the real depth of
+ * this slide's header rather than a constant, and capped at a share of the window
+ * so a short slide keeps room for its content.
+ */
+export function headerBeat(
+  slide: Pick<ChoreographableSlide, 'title' | 'headline' | 'subhead'>,
+  window: number,
+): number {
+  const has = (s: string | undefined) => !!(s ?? '').trim();
+  // The LAST structural cue this slide will emit. The rule rides the headline, so
+  // a headline implies it; a subhead lands after both.
+  const lastLag = has(slide.subhead)
+    ? SUBHEAD_LAG
+    : has(slide.headline)
+      ? RULE_LAG
+      : has(slide.title)
+        ? 0
+        : // No header at all — the points ARE the slide, so there is nothing to wait
+          // for and the first one may land on the first frame.
+          -MIN_CUE_GAP;
+  // HEADER_BEAT is the ceiling stated outright rather than left implied by the
+  // ternary above, so the invariant survives someone adding a fourth tier.
+  return capBeat(Math.min(lastLag + MIN_CUE_GAP, HEADER_BEAT), window);
+}
+
+/**
+ * The floor for an EVIDENCE-BACKED point cue: the least separation from the slide's
+ * own arrival that still reads as a separate event.
+ *
+ * A slide with no header at all gets none of it — the points ARE the slide, so
+ * there is nothing for the first one to clear.
+ */
+export function entranceBeat(
+  slide: Pick<ChoreographableSlide, 'title' | 'headline' | 'subhead'>,
+  window: number,
+): number {
+  const hasHeader = [slide.title, slide.headline, slide.subhead].some((s) => (s ?? '').trim());
+  return hasHeader ? capBeat(ENTRANCE_BEAT, window) : 0;
+}
+
+/** Neither beat may eat more than its share of a short slide's window. */
+function capBeat(beat: number, window: number): number {
+  return Math.max(0, Math.min(beat, Math.max(0, window) * HEADER_BEAT_MAX_SHARE));
+}
 
 /**
  * Resolve every element of one slide to a timestamp.
@@ -369,6 +556,11 @@ export function buildSlideCues(
   // The ceiling every cue is measured against: past this an element would appear
   // and be gone before it could be read.
   const hi = Math.max(lo, slide.end - MIN_ELEMENT_SECONDS);
+  // The two floors for the POINTS, sized to the confidence of the cue they bound —
+  // see the ENTRANCE_BEAT / HEADER_BEAT note. Neither may pass `hi`, so a slide too
+  // short for a beat still draws everything it has.
+  const evidenceFloor = Math.min(lo + entranceBeat(slide, hi - lo), hi);
+  const guessFloor = Math.min(lo + headerBeat(slide, hi - lo), hi);
 
   const { text, segments } = localiseSegments(transcript, slide.segmentIndices ?? []);
 
@@ -383,6 +575,7 @@ export function buildSlideCues(
     record(CUE_TITLE, lo);
     record(CUE_HEADLINE, lo + HEADLINE_LAG);
     record(CUE_RULE, lo + RULE_LAG);
+    record(CUE_SUBHEAD, lo + SUBHEAD_LAG);
     return { at, cues, mode: 'stagger' };
   }
 
@@ -405,7 +598,7 @@ export function buildSlideCues(
         cursor = anchored.offset;
         hit = { at: anchored.at, source: 'anchored', confidence: 1 };
       } else {
-        hit = matchBullet(bullet, segments, floor);
+        hit = matchBullet(bullet, segments, floor, norm, map);
       }
     }
 
@@ -418,7 +611,12 @@ export function buildSlideCues(
   // the ladder means an unresolved bullet sitting between two anchored ones is
   // interpolated between its real neighbours instead of being smeared across the
   // whole slide — the resolved cues act as fixed points.
-  const even = distributeCues(bullets.length, lo, hi);
+  //
+  // The window starts at `guessFloor`, not at `lo`: a guessed cue has no evidence to
+  // place it, and "evenly across the whole slide" put the first guess on the slide's
+  // own entrance frame. Pacing them across the window the POINTS own is the same even
+  // spread, measured from where the content actually begins.
+  const even = distributeCues(bullets.length, guessFloor, hi);
   for (let i = 0; i < resolved.length; i++) {
     if (Number.isFinite(resolved[i].at)) continue;
     const prev = lastFinite(resolved, i);
@@ -426,13 +624,17 @@ export function buildSlideCues(
     resolved[i].at =
       prev != null && next != null
         ? prev.at + ((next.at - prev.at) * (i - prev.index)) / (next.index - prev.index)
-        : (even[i] ?? lo);
+        : (even[i] ?? guessFloor);
   }
 
   // Only evidence-backed cues get a floor. A 'distributed' cue is a guess with
   // no narration behind it, so it stays free for the repair pass to move.
   const cueFloors = resolved.map((r) => (r.source === 'distributed' ? -Infinity : r.at));
-  const repaired = repairCues(resolved.map((r) => r.at), lo, hi, cueFloors);
+  // The points' window opens at `evidenceFloor` — the WEAKER of the two floors, so a
+  // measured cue is nudged by at most ENTRANCE_BEAT and only when it landed on the
+  // entrance frame. The guess floor has already been spent above, in the window the
+  // distributed cues were paced across. See the two-floors note.
+  const repaired = repairCues(resolved.map((r) => r.at), evidenceFloor, hi, cueFloors);
   repaired.forEach((value, i) => {
     const key = cueBullet(i);
     at[key] = ms(value);
@@ -455,6 +657,7 @@ export function buildSlideCues(
     [CUE_TITLE, lo],
     [CUE_HEADLINE, Math.min(lo + HEADLINE_LAG, Math.max(lo, firstBullet))],
     [CUE_RULE, Math.min(lo + RULE_LAG, Math.max(lo, firstBullet))],
+    [CUE_SUBHEAD, Math.min(lo + SUBHEAD_LAG, Math.max(lo, firstBullet))],
   ];
   for (const [key, value] of structural) {
     at[key] = ms(clamp(value, lo, hi));

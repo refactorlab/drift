@@ -2661,6 +2661,24 @@ html[data-theme='dark'] .pg .pg-seg::before {
   opacity: 0.4;
   cursor: default;
 }
+/* A LATCHED icon button (aria-pressed) — a view toggle, not a one-shot action.
+   It holds the accent that the hover state only borrows, so it still reads as
+   "on" once the pointer has moved away.
+
+   The :hover half is not redundant. `.pg .iconbtn:hover:not(:disabled)` is the
+   more specific selector, so without it the button drops back to the neutral
+   hover treatment under the cursor — i.e. it looks OFF at the exact moment you
+   are about to click it again. Hovering a latched button deepens the tint
+   instead. */
+.pg .iconbtn[aria-pressed='true'],
+.pg .iconbtn[aria-pressed='true']:hover:not(:disabled) {
+  color: var(--drift-accent);
+  border-color: color-mix(in srgb, var(--drift-accent) 55%, var(--drift-border));
+  background: color-mix(in srgb, var(--drift-accent) 14%, var(--studio-surface-1));
+}
+.pg .iconbtn[aria-pressed='true']:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--drift-accent) 22%, var(--studio-surface-1));
+}
 
 /* ── Drop zone ────────────────────────────────────────────────────────────
    The icon becomes an accent chip that lifts with the zone on hover/drag. */
@@ -3305,8 +3323,17 @@ html[data-theme='dark'] .pg .pg-seg::before {
   .pg .pg-drop,
   .pg .pg-drop-icon,
   .pg .pv-setup-summary,
+  .pg .pv-icon-swatch,
+  .pg .pv-icon-cell,
+  .pg .pv-icon-slot-clear,
   .pg .pv-scrub::-webkit-slider-thumb {
     transition: none;
+  }
+  /* The picker's open slide and its loading pulse — the pulse in particular
+     repeats for as long as artwork is in flight. */
+  .pg .pv-icon-picker,
+  .pg .pv-icon-glyph.loading {
+    animation: none;
   }
 }
 
@@ -3630,6 +3657,27 @@ html[data-theme='dark'] .pg .pg-seg::before {
   width: 100%;
   height: 100%;
 }
+/* The safe-area guide. Sized in PERCENT (from the renderer's constants, set
+   inline) so it stays true at every preview width, and pinned above the canvas
+   but below nothing — it is a guide, so it must never eat a pointer event. */
+.pv-safe-guide {
+  position: absolute;
+  pointer-events: none;
+  /* LONGHANDS, not the `border` shorthand. An unresolvable var() inside a
+     shorthand invalidates the WHOLE declaration — the dashes disappear along
+     with the colour and the guide silently becomes a black hairline. Split, the
+     worst case is a guide in the fallback accent. */
+  border-width: 1px;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--drift-accent, #ff6b3d) 85%, transparent);
+  border-radius: 2px;
+  /* A hairline sandwich rather than a scrim over the margin. Two reasons: the
+     guide has to read on a near-black deck AND a near-white one, and dimming
+     the margin darkens the very region you turned the guide on to judge. */
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.35),
+    inset 0 0 0 1px rgb(0 0 0 / 0.18);
+}
 
 .pv-transport {
   display: flex;
@@ -3836,6 +3884,19 @@ html[data-theme='dark'] .pg .pg-seg::before {
   outline: none;
   border-color: var(--drift-accent);
 }
+/* The auto-growing variant (AutoTextarea). It must be indistinguishable from a
+   one-line .pv-input until the text needs a second line, so it inherits the
+   field's look and only overrides what a textarea gets wrong by default: the
+   drag handle (the height is measured, so the handle would fight it), the
+   scrollbar (JS turns it back on at the ceiling) and the baseline nudge. */
+.pv-input-grow {
+  display: block;
+  resize: none;
+  overflow-y: hidden;
+  min-height: 0;
+  line-height: 1.45;
+  vertical-align: top;
+}
 .pv-check {
   display: flex;
   align-items: flex-start;
@@ -3857,6 +3918,14 @@ html[data-theme='dark'] .pg .pg-seg::before {
 }
 .pv-note-inline {
   font-style: normal;
+  color: var(--drift-fg-muted);
+}
+/* A note that belongs to the field above it, so it sits tight under the input
+   rather than floating in the group's own rhythm. */
+.pv-hint {
+  margin-top: 5px;
+  font-size: 11px;
+  line-height: 1.45;
   color: var(--drift-fg-muted);
 }
 .pv-reset {
@@ -4400,6 +4469,295 @@ html[data-theme='dark'] .pg .pg-seg::before {
   line-height: 1.5;
 }
 
+/* ── The layout builder ──────────────────────────────────────────────────
+   Compose an arrangement from the templates' parts. The preview leads (it is a
+   real render of the slide, so it is the only honest description of what the
+   controls do) with the summary beside it, then the controls in one column so a
+   ~360px inspector and the wide modal read the same way. */
+.pv-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--drift-border);
+}
+
+.pv-builder-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.pv-builder-summary {
+  flex: 1 1 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pv-builder-desc {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.45;
+  color: var(--drift-fg);
+}
+
+.pv-builder-seeds,
+.pv-builder-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+}
+
+.pv-builder .pv-mini {
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
+/* ── The rebuild plan ────────────────────────────────────────────────────
+   What a rebuild will keep and what it will redo, shown BEFORE the button and
+   repeated after it as a receipt. Deliberately quiet: it is a statement of fact
+   about work that is about to happen, not a warning, so it reads as information
+   in the accent's voice rather than as an alert competing with the action. */
+.pv-rebuild-plan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--drift-accent, #4f46e5) 34%, var(--drift-border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--drift-accent, #4f46e5) 7%, transparent);
+  color: var(--drift-fg);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.pv-rebuild-plan.clean,
+.pv-rebuild-plan.done {
+  border-color: color-mix(in srgb, var(--drift-ok, #16a34a) 34%, var(--drift-border));
+  background: color-mix(in srgb, var(--drift-ok, #16a34a) 7%, transparent);
+}
+
+.pv-rebuild-plan .pv-plan-line {
+  font-weight: 550;
+}
+
+.pv-rebuild-plan .pv-plan-sub {
+  flex: 1 1 100%;
+  opacity: 0.72;
+  font-weight: 400;
+}
+
+/* ── Slide icons: slots + picker ─────────────────────────────────────────
+   One row per place the slide draws an icon, and a picker that expands INSIDE
+   the panel (never a second modal — this lives both in the ~360px inspector and
+   inside the Edit-slide modal, and a nested overlay would cover the very preview
+   you're picking for). Everything here is sized off the 4px grid and the shared
+   radius/elevation families so it reads as part of the studio, not a bolt-on. */
+.pv-icon-fields {
+  gap: var(--space-2);
+}
+.pv-icon-section-title {
+  margin: var(--space-2) 0 calc(var(--space-1) * -1);
+  font: 600 var(--fs-label) / 1 var(--drift-font);
+  color: var(--drift-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.pv-icon-slot {
+  border-radius: var(--r-2);
+}
+.pv-icon-slot.open {
+  background: color-mix(in srgb, var(--drift-accent) 5%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--drift-accent) 22%, transparent);
+}
+.pv-icon-slot-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1);
+}
+
+/* The swatch IS the control: it shows the artwork that will be drawn, and
+   clicking it opens the picker. Empty reads as a dashed placeholder so "nothing
+   chosen" can never be mistaken for a chosen glyph. */
+.pv-icon-swatch {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--drift-border);
+  border-radius: var(--r-2);
+  background: var(--drift-bg-elev, var(--drift-bg));
+  color: var(--drift-fg);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-out), transform var(--dur-2) var(--spring),
+    box-shadow var(--dur-1) var(--ease-out);
+}
+.pv-icon-swatch:hover {
+  border-color: var(--drift-accent);
+  transform: translateY(-1px);
+}
+.pv-icon-swatch.empty {
+  color: var(--drift-fg-muted);
+  border-style: dashed;
+}
+.pv-icon-swatch.active {
+  border-color: var(--drift-accent);
+  box-shadow: var(--studio-ring);
+}
+.pv-icon-slot-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.pv-icon-slot-label {
+  font: 600 var(--fs-caption) / 1.3 var(--drift-font);
+  color: var(--drift-fg);
+}
+/* The bullet's own words, clipped to one line — enough to know WHICH point this
+   icon labels without the row growing with the text. */
+.pv-icon-slot-hint {
+  font: 400 var(--fs-label) / 1.35 var(--drift-font);
+  color: var(--drift-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pv-icon-slot-clear {
+  flex: none;
+  opacity: 0;
+  font-size: var(--fs-label);
+  padding: 3px 7px;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+/* Revealed on hover/focus so a dozen rows aren't a wall of Remove buttons —
+   but always present for keyboard users, who never hover. */
+.pv-icon-slot:hover .pv-icon-slot-clear,
+.pv-icon-slot-clear:focus-visible {
+  opacity: 1;
+}
+
+/* The picker itself. */
+.pv-icon-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--drift-border);
+  border-radius: var(--r-3);
+  background: var(--drift-bg);
+  box-shadow: var(--elev-2);
+  animation: pv-icon-open var(--dur-2) var(--ease-out);
+}
+@keyframes pv-icon-open {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.pv-icon-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--drift-fg-muted);
+}
+.pv-icon-search .pv-input {
+  flex: 1;
+  min-width: 0;
+}
+/* A fixed viewport with its own scroll: the grid can hold 1,700 cells, and
+   without this the panel would push the rest of the editor off screen. */
+.pv-icon-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 268px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pv-icon-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+/* auto-fill, not fixed columns: the same grid works at 320px in the side panel
+   and at 560px inside the modal without a media query. */
+.pv-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+  gap: var(--space-1);
+}
+.pv-icon-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-1);
+  background: none;
+  color: var(--drift-fg);
+  cursor: pointer;
+  transition: background var(--dur-1) var(--ease-out), transform var(--dur-2) var(--spring);
+}
+.pv-icon-cell:hover {
+  background: color-mix(in srgb, var(--drift-accent) 12%, transparent);
+  transform: scale(1.12);
+}
+.pv-icon-cell.active {
+  border-color: var(--drift-accent);
+  background: color-mix(in srgb, var(--drift-accent) 16%, transparent);
+}
+.pv-icon-more {
+  align-self: flex-start;
+}
+.pv-icon-picker-foot {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--studio-hairline, var(--drift-border));
+}
+
+/* Inline SVG artwork. `currentColor` is why the markup is inlined rather than
+   served through an <img>: the icon then follows the panel's text colour in both
+   themes instead of painting flat black. */
+.pv-icon-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+.pv-icon-glyph svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+/* The placeholder while a page of artwork is in flight — same footprint as the
+   icon, so the grid never reflows as it arrives. */
+.pv-icon-glyph.loading {
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--drift-fg) 8%, transparent);
+  animation: pv-icon-pulse 1.2s var(--ease-in-out) infinite;
+}
+@keyframes pv-icon-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
 /* ── Design Studio modal ─────────────────────────────────────────────────
    The side panel is narrow, so the modal is effectively full-bleed with its
    own scroll region — a centred dialog with margins would waste the little
@@ -4737,6 +5095,94 @@ html[data-theme='dark'] .pg .pg-seg::before {
 .pv-export .pg-download {
   min-width: 0; /* let a grid cell shrink instead of forcing an overflow */
   white-space: nowrap;
+}
+
+/* ── Illustrator export ──────────────────────────────────────────────────────
+   A bordered block rather than another loose button, because it is a different
+   KIND of export from the ones around it (a design hand-off, not a deliverable)
+   and it carries options and a caveat that need to read as belonging together. */
+.pv-ai-export {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 10px);
+  margin: var(--space-3, 10px) 0;
+  padding: var(--space-3, 12px) 0 0;
+  border-top: 1px solid var(--studio-border, rgba(127, 127, 127, 0.22));
+}
+.pv-ai-export-note,
+.pv-ai-export-caveat,
+.pv-ai-export-error,
+.pv-ai-export-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pv-ai-export-note {
+  opacity: 0.85;
+}
+.pv-ai-export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* The hint under each option label: quieter, and on its own line so the
+   checkbox row stays scannable. */
+.pv-ai-export-options .pv-check small {
+  display: block;
+  opacity: 0.65;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.pv-ai-export-caveat {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  opacity: 0.75;
+}
+.pv-ai-export-caveat svg {
+  flex: none;
+  margin-top: 2px;
+}
+.pv-ai-export-error {
+  color: var(--danger, #d64545);
+}
+.pv-ai-export-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: var(--space-2, 8px);
+  border-top: 1px solid var(--studio-border, rgba(127, 127, 127, 0.22));
+}
+.pv-ai-export-summary p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+}
+.pv-ai-export-detail {
+  opacity: 0.7;
+}
+
+/* The export's own action: full width like the video export above it, but ghost
+   rather than filled. Two stacked filled buttons read as two primaries and give
+   the eye no order to take them in. */
+.pv-ai-export-go {
+  justify-content: center;
+}
+
+/* The script's filename gets its own line. Inline, it broke the sentence across
+   itself and became unreadable — and it is the one string here someone has to
+   recognise in a folder listing. */
+.pv-ai-export-path {
+  display: block;
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--studio-surface, rgba(127, 127, 127, 0.12));
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 /* Long titles/filenames must never widen the panel and trigger a sideways
@@ -5400,6 +5846,9 @@ html[data-theme='dark'] .pg .pg-seg::before {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /* The side panel is narrow and the save bar grows two controls when dirty —
+     let it drop to its own line rather than crushing the Library button. */
+  flex-wrap: wrap;
   gap: var(--space-2);
   margin-bottom: var(--space-2);
 }
@@ -5426,13 +5875,84 @@ html[data-theme='dark'] .pg .pg-seg::before {
 .pg .pv-lib-btn:active {
   transform: scale(0.97);
 }
-.pg .pv-saved-hint {
+/* ── Save bar: the answer to "is what I see what's stored?" ────────────────────
+   Clean is a quiet, low-contrast statement; dirty raises contrast and grows the
+   two controls out of the same row, so the state CHANGE is what draws the eye —
+   not a control that was always shouting. Nothing here ever blocks the edit. */
+.pg .pv-savebar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-full);
+  transition:
+    background var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out);
+}
+.pg .pv-savebar.dirty {
+  background: color-mix(in srgb, var(--drift-warn) 9%, transparent);
+  border-color: color-mix(in srgb, var(--drift-warn) 32%, transparent);
+}
+.pg .pv-save-state {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+}
+.pg .pv-save-state.saved {
   color: color-mix(in srgb, var(--drift-ok, #22a06b) 90%, var(--drift-fg));
+}
+.pg .pv-save-state.unsaved {
+  color: color-mix(in srgb, var(--drift-warn) 72%, var(--drift-fg));
+}
+/* A dot, not an icon: "pending", the same shorthand every editor uses. */
+.pg .pv-save-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--drift-warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--drift-warn) 18%, transparent);
+}
+.pg .pv-save-btn,
+.pg .pv-discard-btn {
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 650;
+  border-radius: var(--r-full);
+  transition:
+    background var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    transform var(--dur-1) var(--spring);
+}
+.pg .pv-save-btn {
+  color: #fff;
+  background: var(--drift-accent);
+}
+.pg .pv-save-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, #000 10%, var(--drift-accent));
+}
+/* Deliberately the quietest thing in the row: discarding is destructive, so it
+   must never be the button your eye (or your cursor) lands on by default. */
+.pg .pv-discard-btn {
+  color: var(--drift-fg-muted);
+  background: transparent;
+  border: none;
+}
+.pg .pv-discard-btn:hover:not(:disabled) {
+  color: var(--drift-fg);
+  background: var(--studio-surface-1);
+}
+.pg .pv-save-btn:active:not(:disabled),
+.pg .pv-discard-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.pg .pv-save-btn:disabled,
+.pg .pv-discard-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* ── Gallery frame ─────────────────────────────────────────────────────────── */
@@ -5586,6 +6106,21 @@ html[data-theme='dark'] .pg .pg-seg::before {
   letter-spacing: 0.04em;
   color: #fff;
   background: var(--drift-accent);
+  border-radius: var(--r-full);
+}
+/* The card shows the SAVED deck; this says "there's more, not yet committed",
+   so opening it is a promise the gallery already made. */
+.pg .pv-deck-unsaved-badge {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #1a1300;
+  background: var(--drift-warn);
   border-radius: var(--r-full);
 }
 .pg .pv-deck-play {
@@ -5775,11 +6310,18 @@ html[data-theme='dark'] .pg .pg-seg::before {
 @media (prefers-reduced-motion: reduce) {
   .pg .pv-deck-card,
   .pg .pv-deck-new,
-  .pg .pv-lib-btn {
+  .pg .pv-lib-btn,
+  .pg .pv-savebar,
+  .pg .pv-save-btn,
+  .pg .pv-discard-btn {
     transition: none;
   }
   .pg .pv-deck-card:hover,
   .pg .pv-deck-new:hover:not(:disabled) {
+    transform: none;
+  }
+  .pg .pv-save-btn:active:not(:disabled),
+  .pg .pv-discard-btn:active:not(:disabled) {
     transform: none;
   }
 }

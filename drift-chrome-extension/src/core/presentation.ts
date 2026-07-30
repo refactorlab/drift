@@ -26,8 +26,15 @@ import type { MarkdownSection } from './markdownSections';
 // Type-only (erased at compile) so the presentation ↔ slideTheme dependency stays
 // a pure type cycle with no runtime edge — SlideOverrides borrows the deck's
 // motion vocabulary so a per-slide value and its deck fallback share one type.
-import type { RevealMode, SpringConfig } from './slideTheme';
+import type { LogoPosition, RevealMode, SpringConfig } from './slideTheme';
+// Type-only for the same reason as slideTheme above: slideCustomLayout imports
+// MAX_BULLETS and SlideLayout from here, so borrowing its spec type keeps that a
+// pure compile-time cycle with no runtime edge.
+import type { CustomLayoutSpec } from './slideCustomLayout';
 import { GenerationGovernor, passthroughGovernor } from './generationGovernor';
+// What the design can hold, derived from the composed frame rather than guessed
+// — see the clipping ceilings below.
+import { contentCaps, type TierAlignment, type TypeSizing } from './slideDesignSystem';
 
 /** The visual arrangements the renderer knows how to draw. */
 export const SLIDE_LAYOUTS = [
@@ -54,6 +61,29 @@ export const SLIDE_LAYOUTS = [
   'spotlight',    // one sentence given the whole stage
 ] as const;
 export type SlideLayout = (typeof SLIDE_LAYOUTS)[number];
+
+/**
+ * The user-composed arrangement — a fifteenth layout that is not a preset.
+ *
+ * DELIBERATELY OUTSIDE {@link SLIDE_LAYOUTS}, and that is the whole design of it.
+ * `SLIDE_LAYOUTS` is the writer's and the deck's vocabulary: every entry has a
+ * content SHAPE it expresses ({@link LAYOUT_SHAPE}), sits in a pool the variety
+ * pass draws from ({@link SHAPE_LAYOUTS}), and can be chosen for a slide the user
+ * has never looked at. A custom arrangement fits none of that — it belongs to ONE
+ * slide (or one deck) because a person built it there, it expresses whatever shape
+ * they had in mind, and nothing should ever assign it automatically. Putting it in
+ * the list would mean the diversifier could move a slide onto somebody's bespoke
+ * arrangement to break up a run, which is the opposite of what it is for.
+ *
+ * So it is a RENDER target only: reachable through a pinned layout (a slide
+ * override, or the deck's `layoutMode`), never through the writer.
+ */
+export const CUSTOM_LAYOUT = 'custom';
+
+/** A layout the renderer can draw: any preset, or the user-composed one. This is
+ *  the type of every PINNED layout (slide override, deck `layoutMode`) — as
+ *  opposed to `SlideLayout`, which is what the writer chooses from. */
+export type RenderLayout = SlideLayout | typeof CUSTOM_LAYOUT;
 
 /**
  * The SHAPE of a section's content — what the model is asked for instead of a
@@ -212,6 +242,24 @@ export interface SlideContent {
   title: string;
   /** One-line framing under the title. */
   headline: string;
+  /**
+   * The THIRD text tier — a quieter line of context under the headline.
+   *
+   * WHY A THIRD SLOT. Two fields cannot express three levels, and the deck was
+   * papering over that by rendering the SAME field at two different weights: a
+   * headline came out large, bold and underlined on minimal-hero and small, grey
+   * and muted on feature-grid. Both treatments are good; the problem was that the
+   * author could not choose between them, because the choice was a property of the
+   * layout rather than of the writing. Three named tiers — title, headline,
+   * subhead — plus the points give the author the hierarchy directly, and every
+   * layout renders all four identically (see slideRender.planHeader).
+   *
+   * Optional, and that is deliberate rather than incidental: every deck authored
+   * before this existed has no subhead, and an absent one must render exactly as
+   * it did — the header simply closes up. The writer only fills it when the
+   * section genuinely has a second thing to say.
+   */
+  subhead?: string;
   /** 1–4 short points. */
   bullets: string[];
   /** Icon search keywords — a lead keyword plus one per bullet. Resolved to real
@@ -255,7 +303,23 @@ export interface SlideImage {
  *  distinction matters, because changing the theme must still move every slide
  *  the user hasn't explicitly pinned. */
 export interface SlideOverrides {
-  layout?: SlideLayout;
+  /** A PINNED arrangement: any preset, or {@link CUSTOM_LAYOUT} for the one this
+   *  slide composes itself (see {@link customLayout}). */
+  layout?: RenderLayout;
+  /**
+   * This slide's own composed arrangement, used when `layout` is
+   * {@link CUSTOM_LAYOUT}.
+   *
+   * Unset means "follow the deck's" (`DeckTheme.customLayout`), which is the same
+   * inherit-when-absent rule the colours and the motion follow — so a deck can
+   * define one bespoke arrangement and every slide pinned to Custom uses it, until
+   * a slide is given one of its own.
+   *
+   * Plain JSON, so it round-trips through the library's save path untouched; it is
+   * re-normalised on the render path, so a stale or hand-edited spec can never
+   * reach a layout function. See slideCustomLayout.
+   */
+  customLayout?: CustomLayoutSpec;
   transition?: TransitionType;
   background?: string;
   accent?: string;
@@ -267,12 +331,49 @@ export interface SlideOverrides {
   foreground?: string;
   /** Per-slide colour effect id. Unset = follow the deck; 'none' pins "no wash". */
   colorEffectId?: string;
+  /**
+   * Per-slide departure from the deck's type scale.
+   *
+   * Replaced WHOLE rather than merged field-by-field, like `spring`: "this slide's
+   * sizing" is one decision, and a half-inherited multiplier set would mean the
+   * deck's global scale silently reappearing inside a slide the user had tuned.
+   */
+  typeSizing?: TypeSizing;
+  /** Text alignment per tier for THIS slide. Absent tiers follow the deck, and
+   *  absent-at-deck follows the layout — the same ladder the type scale uses. */
+  tierAlign?: TierAlignment;
+  /** Per-slide title ink. Unset = follow the deck. */
+  titleInk?: 'foreground' | 'accent';
   /** Per-slide motion "feel" — how element entrances are timed and how the spring
    *  moves. Each falls back to the deck value when unset, so a slide follows the
    *  deck until the user pins one of these individually. */
   revealMode?: RevealMode;
   staggerFrames?: number;
   spring?: SpringConfig;
+
+  // ── Per-slide LOGO ────────────────────────────────────────────────────────
+  //
+  // The logo was deck-only, and the Design modal said so ("Logo & background are
+  // deck-wide"). That is right for a house mark on every slide and wrong for every
+  // real deck: a title slide wants the lockup big and centred, a partner slide
+  // wants the partner's mark, and a full-bleed photo slide wants none at all. One
+  // deck-wide setting cannot express any of those.
+  //
+  // Each field falls back to the deck's, exactly like the colour and motion
+  // overrides above, so a slide follows the deck until the user pins one — and
+  // {@link logoHidden} is the separate "pin OFF" case, because `undefined` already
+  // means "follow the deck" and so cannot also mean "no logo here".
+  /** Per-slide text logo. Empty string is a real value: it pins "no text mark". */
+  logoText?: string;
+  /** Per-slide image logo (data URI). `null` pins "no image mark" — which, with
+   *  `logoText` unset, falls back to the deck's TEXT logo, not its image. */
+  logoImage?: string | null;
+  logoPosition?: LogoPosition;
+  logoScale?: number;
+  logoCustom?: { x: number; y: number };
+  /** Draw NO logo on this slide, whatever the deck says. The one thing a
+   *  fall-back-when-unset override cannot otherwise express. */
+  logoHidden?: boolean;
 }
 
 /** A slide before timing is known. */
@@ -295,6 +396,22 @@ export interface Slide extends SlideContent {
    *  and on any slide the user never added one to, so the whole render/serialise
    *  path treats "no images" as the empty case. */
   images?: SlideImage[];
+  /**
+   * The user has edited this slide's CONTENT by hand (its title, headline,
+   * subhead, points, or icon keywords).
+   *
+   * WHAT IT IS FOR: an incremental rebuild has to know the difference between text
+   * a model wrote and text a person wrote, because it may cheerfully re-write the
+   * first and must never silently discard the second. `fromBrain` cannot answer
+   * that — it records who wrote the slide ORIGINALLY, and stays true after the
+   * user rewrites every word of it. So the studio sets this flag on every content
+   * edit and {@link ../core/rebuildPlan.planRebuild} treats such a slide as locked
+   * (see its `locked` option); only an explicit "rebuild everything" overrides it.
+   *
+   * Optional and never written as `false`: absent means "as authored", which is
+   * what every deck saved before this existed correctly claims.
+   */
+  edited?: boolean;
 }
 
 // ── Deterministic fallback ───────────────────────────────────────────────────
@@ -499,9 +616,48 @@ export function resolveLayout(
 // The prompt-size, schema, per-chunk slice, downsample and render caps all read
 // this one constant, so this is the only number to move.
 export const MAX_BULLETS = 12;
-const MAX_BULLET_CHARS = 120;
-const MAX_TITLE_CHARS = 70;
-const MAX_HEADLINE_CHARS = 130;
+
+// ── The clipping ceilings, tied to what the design can actually hold ─────────
+//
+// These were hand-typed (120 / 70) and were close to right — which is the
+// problem with a hand-typed limit: nothing connects it to the geometry it is
+// protecting, so a change to the margin or the type scale silently invalidates
+// it. slideDesignSystem.contentCaps() derives both from the composed frame: how
+// many characters two lines of L1 hold, and how many two lines of body copy hold
+// at the readable measure.
+//
+// The MIN is deliberate. The derived value is what the SLIDE can hold; the
+// smaller number is an EDITORIAL choice on top of it (a 70-character title is a
+// title, a 76-character one is a sentence). Taking the tighter of the two keeps
+// today's editorial voice while making the ceiling respond automatically if the
+// design ever shrinks — a cap can tighten by itself, never loosen by itself.
+const DESIGN_CAPS = contentCaps();
+const MAX_BULLET_CHARS = Math.min(120, DESIGN_CAPS.bodyChars);
+const MAX_TITLE_CHARS = Math.min(70, DESIGN_CAPS.titleChars);
+
+// The headline is a PARAGRAPH slot, not a one-liner. It used to be clipped to 130
+// characters, which the writer experienced as an arbitrary limit — because it was
+// one: the column beneath it was empty, so the slide could not justify the cut,
+// and the elided text was simply lost. The renderer now reflows the headline
+// instead (see slideRender's layoutSplitColumns: the block takes the height its
+// words need, the type steps down, and the title and rule move around it), so the
+// real limit is physical — how much room the column has — and it is enforced
+// where it can be measured rather than guessed at here.
+//
+// What remains is a SAFETY ceiling, not a design one: it exists so a stray paste
+// of an entire document into one headline cannot bloat the deck payload or the
+// model prompt. It is deliberately far above any headline a person would write.
+const MAX_HEADLINE_CHARS = 600;
+
+// The SUBHEAD is a genuine one-liner, and unlike the headline it can say so.
+//
+// The headline reflows because a layout gives it a column to reflow INTO. The
+// subhead sits in the header block between the headline and the content band, so
+// every pixel it takes is a pixel the points lose — its size is the design's, but
+// its LENGTH is the writer's, and two lines of the subhead tier is the honest
+// ceiling. Derived from what those two lines actually hold at the locked size,
+// with an editorial cap on top for the same reason the title has one.
+const MAX_SUBHEAD_CHARS = Math.min(180, DESIGN_CAPS.subheadChars);
 
 /**
  * Build a slide from a section using NO model — headings become the title, the
@@ -570,11 +726,16 @@ export function slideSchema(): string {
     properties: {
       title: { type: 'string' },
       headline: { type: 'string' },
+      // The third tier. In `required` with the rest rather than optional: a
+      // grammar-constrained model handles "emit this key, empty when it adds
+      // nothing" far more reliably than it handles an optional key, which it
+      // simply never emits. `coerceSlideContent` treats "" as absent.
+      subhead: { type: 'string' },
       bullets: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS },
       iconKeywords: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS + 1 },
       shape: { type: 'string', enum: [...SLIDE_SHAPES] },
     },
-    required: ['title', 'headline', 'bullets', 'iconKeywords', 'shape'],
+    required: ['title', 'headline', 'subhead', 'bullets', 'iconKeywords', 'shape'],
     additionalProperties: false,
   });
 }
@@ -600,8 +761,9 @@ export const OUT_TOKENS = 320;
 //     WebLLM's grammar constrains the shape anyway.
 const SYSTEM_BASE = [
   'Turn ONE document section into ONE slide. Reply with JSON only, no prose or fences.',
-  '{"title":str,"headline":str,"bullets":[str],"iconKeywords":[str],"shape":str}',
+  '{"title":str,"headline":str,"subhead":str,"bullets":[str],"iconKeywords":[str],"shape":str}',
   'title: <=6 words, Title Case. headline: one sentence on why it matters.',
+  'subhead: one more sentence of context, or "" when the headline already says it all.',
   `bullets: 1-${MAX_BULLETS}, <=14 words, no dashes.`,
   'iconKeywords: one concrete noun per bullet plus one for the slide (shield, clock, users).',
   `shape: ${SLIDE_SHAPES.join('|')}`,
@@ -782,6 +944,9 @@ export function coerceSlideContent(raw: unknown, fallback: Slide): SlideContent 
   const title = clip(stripMarkdown(asString(o.title)), MAX_TITLE_CHARS);
   const bullets = toList(o.bullets).map((b) => clip(stripMarkdown(b), MAX_BULLET_CHARS)).filter(Boolean).slice(0, MAX_BULLETS);
   const headline = clip(stripMarkdown(asString(o.headline)), MAX_HEADLINE_CHARS);
+  // "" is the model saying "the headline says it all" — kept as undefined rather
+  // than an empty string so the renderer's "no subhead" case is one test.
+  const subhead = clip(stripMarkdown(asString(o.subhead)), MAX_SUBHEAD_CHARS) || undefined;
 
   // A slide with neither a title nor a bullet is not a slide.
   if (!title && !bullets.length) return null;
@@ -800,6 +965,11 @@ export function coerceSlideContent(raw: unknown, fallback: Slide): SlideContent 
   return {
     title: title || fallback.title,
     headline: headline || finalBullets[0] || fallback.headline,
+    // NOT defaulted from a bullet the way the headline is. An empty headline has
+    // to be filled — every layout draws that tier — but an empty subhead is a
+    // legitimate answer, and promoting a point into it would both duplicate the
+    // point on screen and spend header height the grid needs.
+    subhead,
     bullets: finalBullets,
     // Pad from the deterministic guess so every bullet has an icon to draw.
     iconKeywords: keywords.length ? keywords : fallback.iconKeywords,
@@ -872,6 +1042,7 @@ export function mergeSlideContents(parts: (SlideContent | null)[], fallback: Sli
     return {
       title: fallback.title,
       headline: fallback.headline,
+      subhead: fallback.subhead,
       bullets: fallback.bullets,
       iconKeywords: fallback.iconKeywords,
       layout: fallback.layout,
@@ -898,12 +1069,16 @@ export function mergeSlideContents(parts: (SlideContent | null)[], fallback: Sli
 
   const headline =
     valid.map((p) => p.headline).find((h) => h && h.trim()) || bullets[0] || fallback.headline;
+  // First chunk that wrote one wins, and NO bullet fallback — see coerceSlideContent
+  // for why an empty subhead is an answer rather than a gap to fill.
+  const subhead = valid.map((p) => p.subhead).find((h) => h && h.trim()) || fallback.subhead;
   const lead = valid.map((p) => p.iconKeywords[0]).find(Boolean) ?? fallback.iconKeywords[0];
   const iconKeywords = [lead, ...kept.map((k) => k.keyword || iconWordFrom(k.bullet))].filter(Boolean) as string[];
 
   return {
     title,
     headline,
+    subhead,
     bullets: bullets.length ? bullets : fallback.bullets,
     iconKeywords: iconKeywords.length ? iconKeywords : fallback.iconKeywords,
     layout: majorityLayout(valid.map((p) => p.layout)),
@@ -931,6 +1106,16 @@ export interface GenerateSlidesOptions {
   /** Thermal brake: pause + periodic cooldown, shared with the audio loop so the
    *  build cools on the combined unit count. Omit for no throttle. */
   governor?: GenerationGovernor;
+  /**
+   * Section indices the WRITER must skip — the incremental rebuild's lever.
+   *
+   * A skipped section still gets its deterministic slide (that is free, and it
+   * keeps the returned array one-slide-per-section), but no model call is made for
+   * it. The caller is expected to substitute the slide it is preserving; see
+   * rebuildPresentation, where this is what makes a one-section edit cost one
+   * writer call instead of one per slide in the deck.
+   */
+  skipSections?: ReadonlySet<number>;
 }
 
 /**
@@ -958,6 +1143,7 @@ export async function generateSlides(sections: MarkdownSection[], opts: Generate
   const contentOf = (s: Slide): SlideContent => ({
     title: s.title,
     headline: s.headline,
+    subhead: s.subhead,
     bullets: s.bullets,
     iconKeywords: s.iconKeywords,
     layout: s.layout,
@@ -976,6 +1162,12 @@ export async function generateSlides(sections: MarkdownSection[], opts: Generate
       onProgress?.(i, sections.length, `Writing slide ${i + 1} of ${sections.length}…`);
       continue;
     }
+
+    // A section the caller is PRESERVING (an incremental rebuild): its
+    // deterministic slide is already in `slides[i]` and will be replaced by the
+    // slide being kept, so a model call here would be work whose result is thrown
+    // away. This is the one place the rebuild's saving is actually made.
+    if (opts.skipSections?.has(i)) continue;
 
     // Read the whole section, chunked to the grounding budget: one slide JSON per
     // chunk, merged into the single slide this section owns. A section that fits
@@ -1104,8 +1296,9 @@ export interface RefineResult {
 // instruction changes wording/emphasis, never invents facts the slide lacked).
 const REFINE_SYSTEM = [
   'Rewrite ONE slide and its spoken narration to follow the user instruction. Reply with JSON only, no prose or fences.',
-  '{"title":str,"headline":str,"bullets":[str],"iconKeywords":[str],"shape":str,"narration":str}',
+  '{"title":str,"headline":str,"subhead":str,"bullets":[str],"iconKeywords":[str],"shape":str,"narration":str}',
   'title: <=6 words, Title Case. headline: one sentence on why it matters.',
+  'subhead: one more sentence of context, or "" when the headline already says it all.',
   `bullets: 1-${MAX_BULLETS}, <=14 words, no dashes.`,
   'iconKeywords: one concrete noun per bullet plus one for the slide.',
   `shape: ${SLIDE_SHAPES.join('|')}`,
@@ -1120,12 +1313,17 @@ function refineSchema(): string {
     properties: {
       title: { type: 'string' },
       headline: { type: 'string' },
+      // The third tier. In `required` with the rest rather than optional: a
+      // grammar-constrained model handles "emit this key, empty when it adds
+      // nothing" far more reliably than it handles an optional key, which it
+      // simply never emits. `coerceSlideContent` treats "" as absent.
+      subhead: { type: 'string' },
       bullets: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS },
       iconKeywords: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_BULLETS + 1 },
       shape: { type: 'string', enum: [...SLIDE_SHAPES] },
       narration: { type: 'string' },
     },
-    required: ['title', 'headline', 'bullets', 'iconKeywords', 'shape', 'narration'],
+    required: ['title', 'headline', 'subhead', 'bullets', 'iconKeywords', 'shape', 'narration'],
     additionalProperties: false,
   });
 }
@@ -1134,6 +1332,7 @@ function refineUserPrompt(slide: Slide, instruction: string): string {
   const current = [
     `Title: ${slide.title}`,
     `Headline: ${slide.headline}`,
+    `Subhead: ${slide.subhead ?? ''}`,
     `Bullets:\n${slide.bullets.map((b) => `- ${b}`).join('\n')}`,
     `Narration: ${truncateToTokens(slide.sourceText, GROUND_TOKENS)}`,
   ].join('\n');
@@ -1160,6 +1359,7 @@ export async function refineSlide(
     content: {
       title: slide.title,
       headline: slide.headline,
+      subhead: slide.subhead,
       bullets: slide.bullets,
       iconKeywords: slide.iconKeywords,
       layout: slide.layout,

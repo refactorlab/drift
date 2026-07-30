@@ -10,58 +10,36 @@
 
 import { useEffect, useRef } from 'react';
 import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, type TimedSlide, type RenderAssets, type DecodedSlideImage } from '../../core/slideRender';
+import type { VectorIcon } from '../../core/iconVector';
 import type { DeckTheme } from '../../core/slideTheme';
 
-/** Settle margin, in seconds, added AFTER the last element cue before sampling —
- *  comfortably beyond the spring and the staggered elements, so the thumbnail is
- *  the settled frame. For a cue-less slide this is the whole offset from t=0. */
-const SETTLED_OFFSET = 6;
-
-/**
- * Build the isolated, fully-settled frame to sample for a thumbnail of `slide`.
- *
- * A thumbnail renders the slide in ISOLATION — rebased to `start: 0` so the
- * sampled time lands inside it wherever the slide actually sits in the deck. The
- * catch is choreography: {@link SlideCues.at} holds ABSOLUTE deck seconds, and
- * the default reveal mode is `'narration'`, which keeps each element hidden until
- * its cue is reached. Rebasing `start` without ALSO rebasing the cues left every
- * element cued far in the future of the sampled frame, so any slide that began
- * past ~{@link SETTLED_OFFSET} into the deck painted all of its text at alpha 0 —
- * a blank thumbnail for every slide but the first.
- *
- * So: rebase the cues onto the same t=0 clock, and sample PAST the last of them
- * (plus the settle margin) rather than at a fixed offset — which also means a
- * slide whose content is cued late now shows fully, instead of mid-entrance.
- */
-export function settledThumbFrame(slide: TimedSlide): { solo: TimedSlide; sampleAt: number } {
-  const at: Record<string, number> = {};
-  if (slide.cues) {
-    for (const [key, sec] of Object.entries(slide.cues.at)) at[key] = Math.max(0, sec - slide.start);
-  }
-  const cues = slide.cues ? { ...slide.cues, at } : undefined;
-  const sampleAt = Math.max(0, ...Object.values(at)) + SETTLED_OFFSET;
-  const solo: TimedSlide = {
-    ...slide,
-    start: 0,
-    // Long enough to hold the sample time even when the last cue lands near the
-    // slide's real end — the thumbnail's clock is synthetic, not the deck's.
-    end: Math.max(1, slide.duration || 10, sampleAt + 1),
-    cues,
-  };
-  return { solo, sampleAt };
-}
+// The settled-frame calculation moved to core (`slideSettled`) once the
+// Illustrator exporter needed the same still, and core cannot depend on a
+// component. Re-exported under its original name so existing callers and tests
+// keep working.
+export { settledSlideFrame as settledThumbFrame, SETTLED_OFFSET } from '../../core/slideSettled';
+import { settledSlideFrame } from '../../core/slideSettled';
 
 export interface SlideThumbProps {
   slide: TimedSlide;
   theme: DeckTheme;
   /** Rasterised icons, shared with the stage so nothing is fetched twice. */
   icons: Map<string, HTMLImageElement>;
+  /** Vector icon artwork, shared with the stage for the same reason — and needed
+   *  for the same REASON the stage needs it: a slide that pins its own accent
+   *  tints its icon per draw, which a pre-tinted bitmap cannot do. Without this a
+   *  thumbnail would show the deck accent beside a preview showing the override. */
+  iconVectors?: Map<string, VectorIcon>;
   logo?: HTMLImageElement | null;
   /** Decoded per-slide images, keyed by SlideImage.id. Optional — a swatch that
    *  only compares style/layout can omit it (placed images are absolutely
    *  positioned, so they look the same in every layout anyway); the main preview
    *  passes it so what you place shows in the thumbnail too. */
   slideImages?: Map<string, DecodedSlideImage>;
+  /** Decoded PER-SLIDE logo marks, keyed by data URI. Needed whenever a slide
+   *  pins a brand mark of its own — without it the renderer finds no bitmap for
+   *  the pinned URI and draws the slide's text logo (or nothing) instead. */
+  slideLogos?: Map<string, HTMLImageElement>;
   /** Rendered width in CSS pixels; height follows 16:9. */
   width?: number;
   /** Marks the swatch as chosen. */
@@ -75,8 +53,10 @@ export function SlideThumb({
   slide,
   theme,
   icons,
+  iconVectors,
   logo = null,
   slideImages,
+  slideLogos,
   width = 150,
   selected = false,
   label,
@@ -88,10 +68,10 @@ export function SlideThumb({
   useEffect(() => {
     const ctx = ref.current?.getContext('2d', { alpha: false });
     if (!ctx) return;
-    const assets: RenderAssets = { theme, icons, logo, slideImages };
+    const assets: RenderAssets = { theme, icons, iconVectors, logo, slideImages, slideLogos };
     // Isolated, fully-revealed frame — see settledThumbFrame for why the cues
     // have to be rebased alongside `start`, not just the timeline.
-    const { solo, sampleAt } = settledThumbFrame(slide);
+    const { solo, sampleAt } = settledSlideFrame(slide);
 
     // A GIF on the slide has to LOOP even in this otherwise-static thumbnail, so
     // when one is present we drive a rAF and pass the wall clock — the renderer
@@ -109,7 +89,7 @@ export function SlideThumb({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [slide, theme, icons, logo, slideImages]);
+  }, [slide, theme, icons, iconVectors, logo, slideImages, slideLogos]);
 
   const height = Math.round((width * STAGE_HEIGHT) / STAGE_WIDTH);
   const body = (

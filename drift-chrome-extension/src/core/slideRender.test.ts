@@ -94,9 +94,20 @@ describe('wrapLines', () => {
     expect(wrapLines('   ', 100, measure)).toEqual([]);
   });
 
-  it('never drops an unbreakably long word — it overflows on its own line', () => {
+  // A word with no break opportunity used to get its own OVERFLOWING line, which
+  // is the one hole real content could still escape the safe frame through — a
+  // URL, a hash, or the `=====` rule a real fixture carries walked off the stage
+  // whatever width the layout had fitted. It is now broken across lines instead:
+  // every character survives, and no line is wider than it was told.
+  it('breaks an unbreakably long word across lines instead of overflowing', () => {
     const lines = wrapLines('hi supercalifragilisticexpialidocious there', 50, measure);
-    expect(lines.join(' ')).toContain('supercalifragilisticexpialidocious');
+    expect(lines.join('').replace(/ /g, '')).toContain('supercalifragilisticexpialidocious');
+    for (const line of lines) expect(measure(line)).toBeLessThanOrEqual(50);
+  });
+
+  it('emits a character too wide to break rather than dropping it', () => {
+    // The degenerate case: nothing fits, but content must never silently vanish.
+    expect(wrapLines('WWW', 1, measure).join('')).toBe('WWW');
   });
 
   it('collapses runs of whitespace', () => {

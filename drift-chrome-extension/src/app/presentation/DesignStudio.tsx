@@ -24,6 +24,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   SLIDE_LAYOUTS,
+  CUSTOM_LAYOUT,
   TRANSITIONS,
   LAYOUT_LABELS,
   TRANSITION_LABELS,
@@ -31,6 +32,8 @@ import {
   type SlideOverrides,
   type SlideImage,
 } from '../../core/presentation';
+import { LayoutBuilder } from './LayoutBuilder';
+import { normalizeCustomSpec, specFromPreset, type CustomLayoutSpec } from '../../core/slideCustomLayout';
 import {
   defaultImagePlacement,
   clampImageRect,
@@ -44,6 +47,8 @@ import {
   applyPreset,
   applyVisualStyle,
   resolveSlideStyle,
+  resolveSlideLogo,
+  hasLogoOverride,
   DEFAULT_SPRING,
   REVEAL_MODES,
   REVEAL_LABELS,
@@ -62,6 +67,7 @@ import {
   STAGE_HEIGHT,
   type TimedSlide,
 } from '../../core/slideRender';
+import type { VectorIcon } from '../../core/iconVector';
 import { validateBackgroundImage, type BackgroundVerdict } from '../../core/slideBackground';
 import { COLOR_EFFECTS } from '../../core/slideColorFx';
 import {
@@ -69,13 +75,18 @@ import {
   autoSelectStyle,
   pickStyleForContent,
 } from '../../core/slideStyles';
+import { AutoTextarea } from './AutoTextarea';
 import { SlideThumb } from './SlideThumb';
 import { SlideGifOverlay } from './SlideGifOverlay';
 import { StylePicker } from './StylePicker';
 import { RawTextSplitter } from './RawTextSplitter';
+import { SlideIconFields } from './SlideIconFields';
 import type { HighlightSpan } from '../../core/slideSplit';
 import { useDecodedImage, useDecodedSlideImages } from './useRenderAssets';
 import { Tabs, useSlidingPill } from '../../ui/controls';
+// The ruleset, live beside the fields it critiques — plus the 8% frame it talks
+// about, drawn over the preview.
+import { DesignCheckPanel, SafeMarginGuides } from './DesignCheckPanel';
 import {
   SparkleIcon,
   LayoutIcon,
@@ -92,11 +103,32 @@ import {
   MaximizeIcon,
   MinimizeIcon,
   ResetIcon,
+  TypeIcon,
 } from '../../ui/icons';
 import { MAX_BULLETS } from '../../core/presentation';
+import {
+  TIER_ALIGNS,
+  TIER_ALIGN_LABEL,
+  POINT_GAP_MULT_MAX,
+  POINT_GAP_MULT_MIN,
+  POINT_GAP_MULT_STEP,
+  SIZE_PRESETS,
+  clampPointGap,
+  type TierAlign,
+  type TierAlignment,
+  SIZING_MAX,
+  SIZING_MIN,
+  SIZING_STEP,
+  TIER_LABEL,
+  clampSizing,
+  isLockedSizing,
+  tierScale,
+  type Tier,
+  type TypeSizing,
+} from '../../core/slideDesignSystem';
 
 type Scope = 'deck' | 'slide';
-type Tab = 'content' | 'audio' | 'style' | 'templates' | 'colors' | 'motion' | 'brand';
+type Tab = 'content' | 'audio' | 'style' | 'templates' | 'type' | 'colors' | 'motion' | 'brand';
 
 // ── Logo placement helpers ────────────────────────────────────────────────────
 // The preview canvas is a 280px-wide render of the 1280×720 stage. The drag
@@ -137,39 +169,66 @@ function logoMeasureCtx(): CanvasRenderingContext2D | null {
   return _logoMeasureCtx;
 }
 
+/**
+ * The logo settings being EDITED, whichever scope owns them.
+ *
+ * Deliberately not a `DeckTheme`: the same controls now edit a per-slide mark,
+ * whose values come off `slide.overrides`. Both scopes resolve into this shape and
+ * write back through one `patch`, so the panel below is written once and cannot
+ * drift between "whole deck" and "this slide" — the same scope-agnostic split the
+ * Colours and Motion tabs already use.
+ */
+interface LogoSpec {
+  logoText: string;
+  logoImage: string | null;
+  logoPosition: LogoPosition;
+  logoScale: number;
+  logoCustom?: { x: number; y: number };
+  /** Slide scope only: draw no logo here at all. */
+  hidden: boolean;
+}
+
 /** Natural (already scaled) width/height of the logo on the 1280×720 stage, or
  *  null when there is nothing to place. Mirrors drawLogo's sizing so the overlay
  *  and the export agree. */
-function measureLogoNatural(theme: DeckTheme, logo: HTMLImageElement | null): { w: number; h: number } | null {
-  const scale = theme.logoScale ?? 1;
+function measureLogoNatural(
+  spec: LogoSpec,
+  fontStack: string,
+  logo: HTMLImageElement | null,
+): { w: number; h: number } | null {
+  if (spec.hidden) return null;
+  const scale = spec.logoScale;
   if (logo && logo.width && logo.height) {
     const h = LOGO_BASE_IMAGE_H * scale;
     return { w: (logo.width / logo.height) * h, h };
   }
-  if (theme.logoText) {
+  if (spec.logoText) {
     const fontPx = LOGO_BASE_TEXT_PX * scale;
     const ctx = logoMeasureCtx();
     if (!ctx) return null;
-    ctx.font = `${fontPx}px ${theme.fontStack}`;
-    return { w: ctx.measureText(theme.logoText).width, h: fontPx };
+    ctx.font = `${fontPx}px ${fontStack}`;
+    return { w: ctx.measureText(spec.logoText).width, h: fontPx };
   }
   return null;
 }
 
 /**
  * A draggable + resizable square over the preview showing where the logo lands.
- * Dragging the box switches the deck to `'custom'` placement and writes a
- * normalised centre; dragging the corner handle changes {@link DeckTheme.logoScale}
- * (independent of position). Pointer maths run through the overlay's own bounding
- * rect, so it stays correct at any modal width.
+ * Dragging the box switches to `'custom'` placement and writes a normalised
+ * centre; dragging the corner handle changes the scale (independent of position).
+ * Pointer maths run through the overlay's own bounding rect, so it stays correct
+ * at any modal width — and it writes through `patch`, so dragging edits the deck
+ * or the one slide depending on which scope is active.
  */
 function LogoDragOverlay({
-  theme,
-  setTheme,
+  spec,
+  fontStack,
+  patch,
   logo,
 }: {
-  theme: DeckTheme;
-  setTheme: (fn: (t: DeckTheme) => DeckTheme) => void;
+  spec: LogoSpec;
+  fontStack: string;
+  patch: (p: Partial<LogoSpec>) => void;
   logo: HTMLImageElement | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -180,8 +239,8 @@ function LogoDragOverlay({
     | null
   >(null);
 
-  const natural = measureLogoNatural(theme, logo);
-  const box = natural ? logoBox(theme, natural.w, natural.h) : null;
+  const natural = measureLogoNatural(spec, fontStack, logo);
+  const box = natural ? logoBox(spec, natural.w, natural.h) : null;
 
   // Pointer position in stage (1280×720) coordinates.
   const toStage = (e: { clientX: number; clientY: number }) => {
@@ -197,14 +256,13 @@ function LogoDragOverlay({
     if (!g || !natural) return;
     const p = toStage(e);
     if (g.mode === 'move') {
-      setTheme((t) => ({
-        ...t,
+      patch({
         logoPosition: 'custom',
         logoCustom: {
           x: Math.min(1, Math.max(0, (p.x - g.offX) / STAGE_WIDTH)),
           y: Math.min(1, Math.max(0, (p.y - g.offY) / STAGE_HEIGHT)),
         },
-      }));
+      });
     } else {
       // Resize symmetrically from the box centre captured at down.
       const halfW = Math.abs(p.x - g.cx);
@@ -212,7 +270,7 @@ function LogoDragOverlay({
         LOGO_SCALE_MAX,
         Math.max(LOGO_SCALE_MIN, (halfW * 2) / g.widthAt1),
       );
-      setTheme((t) => ({ ...t, logoScale: Math.round(scale * 100) / 100 }));
+      patch({ logoScale: Math.round(scale * 100) / 100 });
     }
   };
 
@@ -222,7 +280,7 @@ function LogoDragOverlay({
   };
 
   if (!box || !natural) return null;
-  const scale = theme.logoScale ?? 1;
+  const scale = spec.logoScale;
   const pct = (v: number, span: number) => `${(v / span) * 100}%`;
 
   return (
@@ -413,11 +471,11 @@ function SlideImageOverlay({
   );
 }
 
-/** The on-screen text a Content edit can change (title/headline/bullets/images).
- *  Passed back through onApply so the parent patches the slide alongside the
- *  theme. Images are per-slide CONTENT (like the bullets), never deck Media, so
- *  they ride this channel rather than the theme/overrides ones. */
-export type SlideContentPatch = Pick<TimedSlide, 'title' | 'headline' | 'bullets' | 'images'>;
+/** The on-screen text a Content edit can change (title/headline/bullets/images/
+ *  icons). Passed back through onApply so the parent patches the slide alongside
+ *  the theme. Images and icons are per-slide CONTENT (like the bullets), never
+ *  deck Media, so they ride this channel rather than the theme/overrides ones. */
+export type SlideContentPatch = Pick<TimedSlide, 'title' | 'headline' | 'subhead' | 'bullets' | 'images' | 'iconKeywords'>;
 
 // Content first — the words are what the slide IS; the rest is how they look.
 // After that, widest-decision-first: art direction, then arrangement, then the
@@ -427,6 +485,9 @@ const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
   { id: 'audio', label: 'Audio', icon: <VolumeIcon size={14} /> },
   { id: 'style', label: 'Style', icon: <SparkleIcon size={14} /> },
   { id: 'templates', label: 'Layout', icon: <LayoutIcon size={14} /> },
+  // Between Layout and Colours on purpose: type sizing is the last STRUCTURAL
+  // decision (it changes how much fits), colour is the first cosmetic one.
+  { id: 'type', label: 'Type', icon: <TypeIcon size={14} /> },
   { id: 'colors', label: 'Colours', icon: <ContrastIcon size={14} /> },
   { id: 'motion', label: 'Motion', icon: <MotionIcon size={14} /> },
   // "Media" not "Branding": this tab is where the logo AND the background image
@@ -438,9 +499,16 @@ export interface DesignStudioProps {
   slide: TimedSlide;
   theme: DeckTheme;
   icons: Map<string, HTMLImageElement>;
+  /** Vector icon artwork, preferred over `icons` by the renderer — passed
+   *  straight through to every swatch so the modal's thumbnails and the stage
+   *  behind it draw icons the same way. */
+  iconVectors?: Map<string, VectorIcon>;
   logo: HTMLImageElement | null;
   onApply: (theme: DeckTheme, overrides: SlideOverrides, content?: SlideContentPatch) => void;
   onClose: () => void;
+  /** Artwork the icon picker already fetched, handed straight up so the deck can
+   *  draw it now — this modal's own preview included. See PresentationTool. */
+  onLearnIcon?: (name: string, svg: string) => void;
   /** Jump to the Narration tab (spoken script + TTS re-voice + realign). The
    *  bridge from editing on-screen text to editing what's SPOKEN. Used only as a
    *  fallback when {@link narrationPanel} isn't supplied. */
@@ -460,9 +528,11 @@ export function DesignStudio({
   slide,
   theme,
   icons,
+  iconVectors,
   logo,
   onApply,
   onClose,
+  onLearnIcon,
   onEditNarration,
   narrationPanel,
   onSplit,
@@ -480,16 +550,34 @@ export function DesignStudio({
   // back to the parent's already-decoded bitmap so the logo never flashes out
   // when the modal opens.
   const decodedDraftLogo = useDecodedImage(draftTheme.logoImage);
-  const draftLogo = decodedDraftLogo ?? (draftTheme.logoImage === theme.logoImage ? logo : null);
+  const deckDraftLogo = decodedDraftLogo ?? (draftTheme.logoImage === theme.logoImage ? logo : null);
   const [draftOverrides, setDraftOverrides] = useState<SlideOverrides>(slide.overrides ?? {});
+  // The SLIDE's own mark, decoded the same way. A slide that has not pinned an
+  // image falls back to the deck's already-decoded bitmap, so switching scope never
+  // flashes the logo out of the preview.
+  const decodedSlideLogo = useDecodedImage(draftOverrides.logoImage ?? null);
+  const slideDraftLogo = draftOverrides.logoImage === undefined ? deckDraftLogo : decodedSlideLogo;
+  // The preview renders through renderFrame, which looks a PINNED mark up by its
+  // data URI — so the draft bitmap has to reach it as a keyed map, not just as the
+  // `logo` prop (that one is the deck's).
+  const draftSlideLogos = useMemo(() => {
+    const m = new Map<string, HTMLImageElement>();
+    if (draftOverrides.logoImage && decodedSlideLogo) m.set(draftOverrides.logoImage, decodedSlideLogo);
+    return m;
+  }, [draftOverrides.logoImage, decodedSlideLogo]);
   // The slide's ON-SCREEN text, editable right here so you change the words while
   // watching them re-render in the live preview. Spoken narration is a separate
   // string (re-voiced via TTS in the Narration tab) — the Content panel links to it.
   const [draftContent, setDraftContent] = useState<SlideContentPatch>({
     title: slide.title,
     headline: slide.headline,
+    // Seeded to '' rather than left undefined so the textarea is controlled from
+    // the first keystroke; the DIRTY baseline below matches this exactly, so a deck
+    // authored before the third tier existed does not read as edited on open.
+    subhead: slide.subhead ?? '',
     bullets: slide.bullets,
     images: slide.images ?? [],
+    iconKeywords: slide.iconKeywords,
   });
   // Decode the DRAFT images (by id) so the preview shows what's placed as it is
   // placed — the same off-render decode the parent runs for the committed deck,
@@ -512,6 +600,10 @@ export function DesignStudio({
   // the Content tab (it's an image tool), and reset on leaving so the logo/media
   // overlays always see the compact 280px stage they're measured against.
   const [previewExpanded, setPreviewExpanded] = useState(false);
+  // The safe-frame overlay. Off by default (it is a working aid, not decoration)
+  // and owned here because it is drawn over the PREVIEW while it is toggled from
+  // the Design check panel below.
+  const [showGuides, setShowGuides] = useState(false);
   const imageEditing = tab === 'content';
   const stageW = imageEditing && previewExpanded ? PREVIEW_W_LARGE : LOGO_PREVIEW_W;
   const stageH = imageEditing && previewExpanded ? PREVIEW_H_LARGE : LOGO_PREVIEW_H;
@@ -529,11 +621,11 @@ export function DesignStudio({
 
   /** File → data URL on the draft. Shared by all three ways a logo arrives
    *  (drop, paste, browse) so they can't drift apart. */
+  /** Read an image logo in at the ACTIVE scope — the deck's mark, or this slide's. */
   const readLogo = (file: File) => {
     if (!file.type.startsWith('image/')) return;
     const reader = new FileReader();
-    reader.onload = () =>
-      setDraftTheme((t) => ({ ...t, logoImage: typeof reader.result === 'string' ? reader.result : null }));
+    reader.onload = () => patchLogo({ logoImage: typeof reader.result === 'string' ? reader.result : null });
     reader.readAsDataURL(file);
   };
 
@@ -758,11 +850,121 @@ export function DesignStudio({
     draftOverrides.staggerFrames !== undefined ||
     draftOverrides.spring !== undefined;
 
+  // ── Type sizing, at whichever scope is active ─────────────────────────────
+  //
+  // Shows the EFFECTIVE value (override, else deck) so a slide that is following
+  // the deck still reads the real sizes rather than a row of 1.00× placeholders —
+  // the same rule the motion sliders follow.
+  const effSizing: TypeSizing = (scope === 'deck' ? draftTheme.typeSizing : (draftOverrides.typeSizing ?? draftTheme.typeSizing)) ?? {};
+  const effTitleInk = (scope === 'deck' ? draftTheme.titleInk : (draftOverrides.titleInk ?? draftTheme.titleInk)) ?? 'foreground';
+  // The sizes the deck will actually render at — computed through the same
+  // function the renderer uses, so the readout cannot disagree with the canvas.
+  const effTiers = tierScale(effSizing);
+  // Alignment resolves like the sizing above: at slide scope you see what THIS slide
+  // is doing (its pin, else the deck's); touching a control pins it.
+  const effAlign: TierAlignment =
+    (scope === 'deck' ? draftTheme.tierAlign : (draftOverrides.tierAlign ?? draftTheme.tierAlign)) ?? {};
+  const slideTypePinned =
+    draftOverrides.typeSizing !== undefined ||
+    draftOverrides.titleInk !== undefined ||
+    draftOverrides.tierAlign !== undefined;
+
+  // ── The logo, at whichever scope is active ────────────────────────────────
+  //
+  // The brand mark used to be deck-only and the panel said so. It resolves like the
+  // colours now: at slide scope you see what THIS slide is doing (its pin, else the
+  // deck's), and touching a control pins it. `hidden` is the extra state a
+  // fall-back-when-unset override cannot express — "no logo on this one".
+  const effLogo: LogoSpec =
+    scope === 'deck'
+      ? {
+          logoText: draftTheme.logoText,
+          logoImage: draftTheme.logoImage,
+          logoPosition: draftTheme.logoPosition,
+          logoScale: draftTheme.logoScale ?? 1,
+          logoCustom: draftTheme.logoCustom,
+          hidden: false,
+        }
+      : (() => {
+          const r = resolveSlideLogo({ overrides: draftOverrides }, draftTheme);
+          return {
+            logoText: r.text,
+            logoImage: r.image,
+            logoPosition: r.position,
+            logoScale: r.scale,
+            logoCustom: r.custom,
+            hidden: r.hidden,
+          };
+        })();
+  const draftLogo = scope === 'deck' ? deckDraftLogo : slideDraftLogo;
+  const slideLogoPinned = hasLogoOverride({ overrides: draftOverrides });
+
+  /** Write logo settings at the ACTIVE scope. */
+  const patchLogo = (p: Partial<LogoSpec>) => {
+    if (scope === 'deck') {
+      setDraftTheme((t) => ({
+        ...t,
+        ...(p.logoText !== undefined ? { logoText: p.logoText } : {}),
+        ...('logoImage' in p ? { logoImage: p.logoImage ?? null } : {}),
+        ...(p.logoPosition !== undefined ? { logoPosition: p.logoPosition } : {}),
+        ...(p.logoScale !== undefined ? { logoScale: p.logoScale } : {}),
+        ...(p.logoCustom !== undefined ? { logoCustom: p.logoCustom } : {}),
+      }));
+      return;
+    }
+    setDraftOverrides((o) => ({
+      ...o,
+      ...(p.logoText !== undefined ? { logoText: p.logoText } : {}),
+      // `'logoImage' in p` rather than a null check: pinning the slide's image to
+      // NULL is a real edit ("drop the deck's picture mark here"), and `??` would
+      // read it as "no change".
+      ...('logoImage' in p ? { logoImage: p.logoImage ?? null } : {}),
+      ...(p.logoPosition !== undefined ? { logoPosition: p.logoPosition } : {}),
+      ...(p.logoScale !== undefined ? { logoScale: p.logoScale } : {}),
+      ...(p.logoCustom !== undefined ? { logoCustom: p.logoCustom } : {}),
+      ...(p.hidden !== undefined ? { logoHidden: p.hidden || undefined } : {}),
+    }));
+  };
+
+  /** Clear the per-slide LOGO pins so the slide shows the deck's mark again. */
+  const clearSlideLogo = () =>
+    setDraftOverrides((o) => ({
+      ...o,
+      logoText: undefined,
+      logoImage: undefined,
+      logoPosition: undefined,
+      logoScale: undefined,
+      logoCustom: undefined,
+      logoHidden: undefined,
+    }));
+
   /** Write a value at the ACTIVE scope. At slide scope, `undefined` clears the
    *  pin so the slide follows the deck again. */
-  const setLayout = (layout: SlideLayout | 'auto' | undefined) => {
+  const setLayout = (layout: SlideLayout | typeof CUSTOM_LAYOUT | 'auto' | undefined) => {
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, layoutMode: layout === undefined ? 'auto' : layout }));
     else setDraftOverrides((o) => ({ ...o, layout: layout === 'auto' ? undefined : layout }));
+  };
+
+  // ── The custom arrangement ────────────────────────────────────────────────
+  //
+  // Resolved the same way every other per-slide value is (override → deck →
+  // default) so that pinning a slide to Custom without composing anything shows
+  // the deck's arrangement rather than a surprise, and SEEDED from the layout the
+  // slide is currently showing: switching to Custom is a starting point, not a
+  // reset. Writing goes to the active scope, and at slide scope it pins BOTH the
+  // layout and the spec — a slide set to Custom with no spec of its own would
+  // otherwise silently follow the deck's, which is not what dragging a slider means.
+  const isCustom = scope === 'deck' ? draftTheme.layoutMode === CUSTOM_LAYOUT : draftOverrides.layout === CUSTOM_LAYOUT;
+  const effectiveCustom = normalizeCustomSpec(
+    (scope === 'slide' ? draftOverrides.customLayout : undefined) ??
+      draftTheme.customLayout ??
+      // Seed from whatever this slide is drawn with today, so Custom opens as a
+      // copy of the arrangement on screen.
+      (resolved.layout === CUSTOM_LAYOUT ? undefined : specFromPreset(resolved.layout as SlideLayout)),
+  );
+  const setCustomLayout = (spec: CustomLayoutSpec) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, layoutMode: CUSTOM_LAYOUT, customLayout: spec }));
+    else setDraftOverrides((o) => ({ ...o, layout: CUSTOM_LAYOUT, customLayout: spec }));
   };
   const setTransition = (transition: TransitionSetting | undefined) => {
     // 'auto' is a DECK-level concept only: a per-slide override exists to pin one
@@ -796,6 +998,38 @@ export function DesignStudio({
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, colorEffectId: id ?? t.colorEffectId }));
     else setDraftOverrides((o) => ({ ...o, colorEffectId: id }));
   };
+  /** Write one multiplier at the active scope. A slide's sizing is SEEDED from the
+   *  deck's when first pinned, so nudging the title alone does not silently reset
+   *  the other tiers to the locked scale. */
+  const setSizing = (patch: Partial<TypeSizing>) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, typeSizing: { ...t.typeSizing, ...patch } }));
+    else setDraftOverrides((o) => ({ ...o, typeSizing: { ...(o.typeSizing ?? draftTheme.typeSizing), ...patch } }));
+  };
+  /** Pin (or clear) one tier's alignment. `undefined` is "follow the layout", which is
+   *  a real state and not a missing value — hence the explicit delete rather than a
+   *  merge that would leave the key behind. */
+  const setTierAlign = (tier: 'title' | 'headline' | 'subhead' | 'body', align: TierAlign | undefined) => {
+    const next = (base: TierAlignment | undefined): TierAlignment | undefined => {
+      const merged: TierAlignment = { ...base };
+      if (align === undefined) delete merged[tier];
+      else merged[tier] = align;
+      return Object.keys(merged).length ? merged : undefined;
+    };
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, tierAlign: next(t.tierAlign) }));
+    else setDraftOverrides((o) => ({ ...o, tierAlign: next(o.tierAlign ?? draftTheme.tierAlign) }));
+  };
+  const setTitleInk = (ink: 'foreground' | 'accent' | undefined) => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, titleInk: ink ?? t.titleInk }));
+    else setDraftOverrides((o) => ({ ...o, titleInk: ink }));
+  };
+  /** Back to the canonical locked scale. At deck scope that means clearing the
+   *  departure entirely (`undefined`, not a set of 1s — "the locked scale" is the
+   *  ABSENCE of a departure, and storing 1s would light the customised badge). */
+  const resetSizing = () => {
+    if (scope === 'deck') setDraftTheme((t) => ({ ...t, typeSizing: undefined, titleInk: 'foreground', tierAlign: undefined }));
+    else setDraftOverrides((o) => ({ ...o, typeSizing: undefined, titleInk: undefined, tierAlign: undefined }));
+  };
+
   const setReveal = (m: RevealMode | undefined) => {
     if (scope === 'deck') setDraftTheme((t) => ({ ...t, revealMode: m ?? t.revealMode }));
     else setDraftOverrides((o) => ({ ...o, revealMode: m }));
@@ -838,8 +1072,10 @@ export function DesignStudio({
   const contentDirty = !same(draftContent, {
     title: slide.title,
     headline: slide.headline,
+    subhead: slide.subhead ?? '',
     bullets: slide.bullets,
     images: slide.images ?? [],
+    iconKeywords: slide.iconKeywords,
   });
   const dirty = !same(draftTheme, theme) || !same(draftOverrides, slide.overrides ?? {}) || contentDirty;
 
@@ -938,15 +1174,26 @@ export function DesignStudio({
               slide={previewSlide}
               theme={draftTheme}
               icons={icons}
-              logo={draftLogo}
+                    iconVectors={iconVectors}
+              logo={deckDraftLogo}
+              slideLogos={draftSlideLogos}
               slideImages={draftSlideImages}
               width={stageW}
             />
             {/* GIFs loop natively as DOM <img> over the thumb canvas (which can't
                 loop one). Under the drag overlay so its handles stay clickable. */}
             <SlideGifOverlay images={draftImages} style={{ top: 2, left: 2, width: stageW, height: stageH }} />
-            {tab === 'brand' && scope === 'deck' && (draftTheme.logoImage || draftTheme.logoText) && (
-              <LogoDragOverlay theme={draftTheme} setTheme={setDraftTheme} logo={draftLogo} />
+            {/* Drag-to-place works at BOTH scopes now — the overlay writes through
+                patchLogo, so dragging at slide scope pins that slide's placement
+                and dragging at deck scope moves the deck's mark, with no second
+                copy of the gesture code. */}
+            {tab === 'brand' && !effLogo.hidden && (effLogo.logoImage || effLogo.logoText) && (
+              <LogoDragOverlay
+                spec={effLogo}
+                fontStack={draftTheme.fontStack}
+                patch={patchLogo}
+                logo={draftLogo}
+              />
             )}
             {/* Place images right on the preview whenever the Content tab is open
                 and there are any — drag to move, corner to resize, × to remove.
@@ -963,6 +1210,10 @@ export function DesignStudio({
                 stageH={stageH}
               />
             )}
+            {/* The 8% frame every layout composes inside, drawn over the preview
+                on request. Percentage-based, so it is correct at the compact
+                stage AND the expanded one; inert, so it never intercepts a drag. */}
+            {showGuides && <SafeMarginGuides />}
           </div>
 
           {/* ── Image toolbar, DIRECTLY under the preview ──────────────────
@@ -1143,12 +1394,29 @@ export function DesignStudio({
               </label>
               <label className="pv-field wide">
                 <span>Headline</span>
-                <input
-                  className="pv-input"
-                  type="text"
+                <AutoTextarea
                   value={draftContent.headline}
                   onChange={(e) => setDraftContent((c) => ({ ...c, headline: e.target.value }))}
                 />
+                <span className="pv-hint">
+                  Bold, with the accent rule under it. Write as much as the point needs — the slide reflows around it.
+                </span>
+              </label>
+              {/* THE THIRD TIER. Two fields could not express three levels, so the
+                  deck used to render the SAME headline as a bold underlined
+                  statement on one layout and a small grey line on another — the
+                  treatment belonged to the layout instead of to the writing. Now
+                  each tier has one fixed look on all fourteen, and this is the
+                  quiet one. Optional: an empty subhead simply closes the header up. */}
+              <label className="pv-field wide">
+                <span>Subhead</span>
+                <AutoTextarea
+                  value={draftContent.subhead ?? ''}
+                  onChange={(e) => setDraftContent((c) => ({ ...c, subhead: e.target.value }))}
+                />
+                <span className="pv-hint">
+                  The quiet third line — smaller and muted. Leave it empty if the headline says it all.
+                </span>
               </label>
               <div className="pv-field wide">
                 <span>Bullets</span>
@@ -1183,6 +1451,39 @@ export function DesignStudio({
                     <PlusIcon size={14} /> Add bullet
                   </button>
                 )}
+              </div>
+
+              {/* Icons, one slot per place the slide draws one. Right below the
+                  bullets because each row labels a bullet — and picking one
+                  updates the preview above on the next frame, which is the whole
+                  reason this is a picker and not a keyword box. */}
+              <SlideIconFields
+                iconKeywords={draftContent.iconKeywords}
+                bullets={draftContent.bullets}
+                suggestFrom={`${draftContent.title} ${draftContent.headline} ${draftContent.subhead ?? ''}`}
+                onChange={(iconKeywords, learned) => {
+                  setDraftContent((c) => ({ ...c, iconKeywords }));
+                  // Straight to the parent, NOT held until Apply: the preview in
+                  // this modal draws from the parent's rasterised icon map, so
+                  // the artwork has to be there before the next frame.
+                  if (learned) onLearnIcon?.(learned.name, learned.svg);
+                }}
+              />
+
+              {/* THE DESIGN CHECK, beside the words it is about.
+                  The layout half of the ruleset is derived and cannot be broken
+                  from here; what CAN be broken is the writing — a title too long
+                  to hold in two lines, a point that is really a paragraph — and
+                  the only useful moment to say so is while it is being typed. It
+                  reads the DRAFT, so the verdict follows the caret. */}
+              <div className="pv-narration-bridge">
+                <DesignCheckPanel
+                  slide={draftContent}
+                  slideIndex={slide.index}
+                  guides={showGuides}
+                  onGuidesChange={setShowGuides}
+                  onApplyFix={(patch) => setDraftContent((c) => ({ ...c, ...patch }))}
+                />
               </div>
 
               {/* Images are added + arranged in the toolbar directly under the
@@ -1246,6 +1547,7 @@ export function DesignStudio({
                     onChange={setDraftTheme}
                     slide={previewSlide}
                     icons={icons}
+                    iconVectors={iconVectors}
                     logo={draftLogo}
                     autoPick={autoPicked}
                     onChooseCustom={() => setTab('colors')}
@@ -1276,6 +1578,7 @@ export function DesignStudio({
                     slide={previewSlide}
                     theme={previewWith({ layoutMode: 'auto' })}
                     icons={icons}
+                    iconVectors={iconVectors}
                     logo={draftLogo}
                     width={132}
                     label="Auto · per section"
@@ -1289,6 +1592,7 @@ export function DesignStudio({
                     slide={{ ...previewSlide, overrides: { ...draftOverrides, layout: undefined } }}
                     theme={draftTheme}
                     icons={icons}
+                    iconVectors={iconVectors}
                     logo={draftLogo}
                     width={132}
                     label="Follow deck"
@@ -1302,6 +1606,7 @@ export function DesignStudio({
                     slide={{ ...previewSlide, overrides: { ...draftOverrides, layout } }}
                     theme={draftTheme}
                     icons={icons}
+                    iconVectors={iconVectors}
                     logo={draftLogo}
                     width={132}
                     label={LAYOUT_LABELS[layout]}
@@ -1309,7 +1614,42 @@ export function DesignStudio({
                     onClick={() => setLayout(layout)}
                   />
                 ))}
+                {/* ── Custom ──────────────────────────────────────────────────
+                    A fifteenth card, at the END of the templates rather than in a
+                    tab of its own: the decision it belongs to is "which
+                    arrangement", and putting it anywhere else would hide it from
+                    the moment the user is actually making that choice. Selecting
+                    it opens the builder below, seeded from whatever arrangement
+                    the slide is showing now — so Custom starts as a copy of
+                    something that already works, never as a blank slide. */}
+                <SlideThumb
+                  slide={{ ...previewSlide, overrides: { ...draftOverrides, layout: CUSTOM_LAYOUT, customLayout: effectiveCustom } }}
+                  theme={draftTheme}
+                  icons={icons}
+                  iconVectors={iconVectors}
+                  logo={draftLogo}
+                  width={132}
+                  label="Custom…"
+                  selected={isCustom}
+                  onClick={() => setCustomLayout(effectiveCustom)}
+                  title="Build an arrangement from the parts of the templates"
+                />
               </div>
+              {isCustom && (
+                <LayoutBuilder
+                  spec={effectiveCustom}
+                  onChange={setCustomLayout}
+                  slide={previewSlide}
+                  theme={draftTheme}
+                  icons={icons}
+                  logo={draftLogo}
+                  scope={scope}
+                  following={scope === 'slide' && draftOverrides.customLayout === undefined}
+                  onFollowDeck={
+                    scope === 'slide' ? () => setDraftOverrides((o) => ({ ...o, customLayout: undefined })) : undefined
+                  }
+                />
+              )}
             </>
           )}
 
@@ -1326,6 +1666,7 @@ export function DesignStudio({
                         slide={previewSlide}
                         theme={applyPreset(draftTheme, p.id)}
                         icons={icons}
+                    iconVectors={iconVectors}
                         logo={draftLogo}
                         width={132}
                         label={p.name}
@@ -1541,6 +1882,179 @@ export function DesignStudio({
           )}
 
           {/* ── Motion ────────────────────────────────────────────────────── */}
+          {/* ── Type: the locked scale, and the control over it ───────────────
+              WHY THIS TAB EXISTS. Every layout used to declare its own title size
+              (34, 36, 38, 40, 46, 50, 54, 58), so a title changed size whenever the
+              slide's arrangement changed and a deck had no scale for the eye to
+              learn. There is now ONE scale for all fourteen — and because it is one
+              scale, it is finally something a user can be given a dial for. The
+              dials cannot break it: the global size moves all four tiers together,
+              and each per-tier trim is clamped against the tier above it, so no
+              setting can make a bullet larger than its title. */}
+          {tab === 'type' && (
+            <>
+              <p className="pv-note">
+                One type scale for every layout, so switching a slide's arrangement rearranges it without re-typesetting
+                it. {scope === 'slide' ? 'Changing anything here pins this slide.' : 'Applies to the whole deck.'}
+              </p>
+
+              <h4 className="pv-group-title">Overall size</h4>
+              <div className="pv-optgrid">
+                {scope === 'slide' && (
+                  <button
+                    className={`pv-optchip ${draftOverrides.typeSizing === undefined ? 'selected' : ''}`}
+                    onClick={() => setDraftOverrides((o) => ({ ...o, typeSizing: undefined }))}
+                  >
+                    Follow deck
+                  </button>
+                )}
+                {SIZE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    className={`pv-optchip ${clampSizing(effSizing.scale) === preset.scale ? 'selected' : ''}`}
+                    onClick={() => setSizing({ scale: preset.scale })}
+                    title={`${Math.round(preset.scale * 100)}% of the locked scale`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <p className="pv-note">
+                Moves all four tiers together, so the hierarchy is preserved by construction. Bigger type means less
+                room — dense slides shrink their points to fit rather than dropping any.
+              </p>
+
+              {/* Per-tier trim. One row per tier, each showing the size the canvas
+                  will actually use — read through the same tierScale() the renderer
+                  calls, so the number here cannot drift from the pixels there. */}
+              <h4 className="pv-group-title">Fine-tune each tier</h4>
+              {(['title', 'headline', 'subhead', 'body'] as Tier[]).map((tier) => (
+                <label className="pv-field wide" key={tier}>
+                  <span>
+                    {TIER_LABEL[tier]} · {effTiers[tier].px}px
+                    {clampSizing(effSizing[tier]) !== 1 && ` · ${Math.round(clampSizing(effSizing[tier]) * 100)}%`}
+                  </span>
+                  <input
+                    type="range"
+                    aria-label={`${TIER_LABEL[tier]} size`}
+                    min={SIZING_MIN}
+                    max={SIZING_MAX}
+                    step={SIZING_STEP}
+                    value={clampSizing(effSizing[tier])}
+                    onChange={(e) => setSizing({ [tier]: Number(e.target.value) })}
+                  />
+                </label>
+              ))}
+              <p className="pv-note">
+                Each tier is held below the one above it, so the sizes can be tuned freely without the hierarchy ever
+                inverting. Bullets shrink further on their own when a slide carries a lot of them.
+              </p>
+
+              {/* TEXT ALIGNMENT, per tier. Alignment used to belong to the layout —
+                  one value for the whole header, applied to all three tiers together.
+                  That is the right DEFAULT and was the wrong ceiling: a centred title
+                  over a left-aligned headline is a standard editorial composition and
+                  there was no way to ask for it. "Follow layout" is the absence of a
+                  setting, which is why an untouched deck renders exactly as before. */}
+              <h4 className="pv-group-title">Text alignment</h4>
+              {(['title', 'headline', 'subhead', 'body'] as const).map((tier) => (
+                <div className="pv-field wide" key={`align-${tier}`}>
+                  <span>{TIER_LABEL[tier]}</span>
+                  <div className="pv-optgrid">
+                    <button
+                      className={`pv-optchip ${effAlign[tier] === undefined ? 'selected' : ''}`}
+                      onClick={() => setTierAlign(tier, undefined)}
+                      title="Let the layout decide, as it always has"
+                    >
+                      Follow layout
+                    </button>
+                    {TIER_ALIGNS.map((option) => (
+                      <button
+                        key={option}
+                        className={`pv-optchip ${effAlign[tier] === option ? 'selected' : ''}`}
+                        onClick={() => setTierAlign(tier, option)}
+                        aria-label={`${TIER_LABEL[tier]} aligned ${TIER_ALIGN_LABEL[option]}`}
+                      >
+                        {TIER_ALIGN_LABEL[option]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              <p className="pv-note">
+                Each tier keeps its own axis, and the accent rule follows the headline it underlines. Left unset, a tier
+                aligns the way its layout composes — centred on a hero or a quote, left on a list. Centring the bullets
+                drops their markers: a dot is a hanging indent, and centred text gives it nothing to hang from.
+              </p>
+
+              {/* AIR BETWEEN POINTS. A spacing dial rather than a size one, and it
+                  earns a control because the right amount is a judgement about the
+                  writing: three long points want the air, twelve short ones want the
+                  density. Safe to expose freely — unlike a font size it cannot invert
+                  the hierarchy, and the fit still shrinks the type before it drops a
+                  point, so a generous setting costs size and never content. */}
+              <h4 className="pv-group-title">Space between points</h4>
+              <label className="pv-field wide">
+                <span>
+                  Gap · {Math.round(clampPointGap(effSizing.pointGap) * 100)}%
+                  {clampPointGap(effSizing.pointGap) === 1 && ' · default'}
+                </span>
+                <input
+                  type="range"
+                  aria-label="Space between points"
+                  min={POINT_GAP_MULT_MIN}
+                  max={POINT_GAP_MULT_MAX}
+                  step={POINT_GAP_MULT_STEP}
+                  value={clampPointGap(effSizing.pointGap)}
+                  onChange={(e) => setSizing({ pointGap: Number(e.target.value) })}
+                />
+              </label>
+              <p className="pv-note">
+                The gap between one point and the next, as a share of the line height — so it stays in proportion when a
+                dense slide shrinks its type. Points used to sit barely further apart than their own wrapped lines, which
+                read as one paragraph broken in odd places.
+              </p>
+
+              <h4 className="pv-group-title">Title colour</h4>
+              <div className="pv-optgrid">
+                {scope === 'slide' && (
+                  <button
+                    className={`pv-optchip ${draftOverrides.titleInk === undefined ? 'selected' : ''}`}
+                    onClick={() => setTitleInk(undefined)}
+                  >
+                    Follow deck
+                  </button>
+                )}
+                <button
+                  className={`pv-optchip ${effTitleInk === 'foreground' ? 'selected' : ''}`}
+                  onClick={() => setTitleInk('foreground')}
+                >
+                  Text colour
+                </button>
+                <button
+                  className={`pv-optchip ${effTitleInk === 'accent' ? 'selected' : ''}`}
+                  onClick={() => setTitleInk('accent')}
+                >
+                  Accent
+                </button>
+              </div>
+              <p className="pv-note">
+                Thirteen layouts set the title in the text colour and one set it in the accent — which nobody chose. Now
+                it is one decision that holds across all of them.
+              </p>
+
+              {(scope === 'deck'
+                ? !isLockedSizing(draftTheme.typeSizing) ||
+                  draftTheme.titleInk !== 'foreground' ||
+                  draftTheme.tierAlign !== undefined
+                : slideTypePinned) && (
+                <button className="btn ghost pv-reset" onClick={resetSizing}>
+                  <ResetIcon size={14} /> {scope === 'deck' ? 'Back to the locked scale' : 'Follow the deck'}
+                </button>
+              )}
+            </>
+          )}
+
           {tab === 'motion' && (
             <>
               <h4 className="pv-group-title">Transition</h4>
@@ -1671,23 +2185,58 @@ export function DesignStudio({
           )}
 
           {/* ── Branding ──────────────────────────────────────────────────── */}
+          {/* THE LOGO IS PER-SLIDE NOW, so these controls are scope-agnostic: they
+              read `effLogo` (the slide's pin, else the deck's) and write through
+              `patchLogo`, exactly like Colours and Motion. This panel used to say
+              "Logo & background are deck-wide — switch to Whole deck", which was a
+              real limitation, not a UI choice: a title slide wants the lockup big
+              and centred, a partner slide wants the partner's mark, and a
+              full-bleed photo slide wants none. The BACKGROUND image and the
+              timecode ribbon genuinely are deck-wide and stay gated below. */}
           {tab === 'brand' && (
             <>
-              {scope === 'slide' ? (
-                <p className="pv-note">
-                  Logo &amp; background are deck-wide — switch to <strong>Whole deck</strong> to change them.
-                </p>
-              ) : (
-                <>
+                  {scope === 'slide' && (
+                    <div className="pv-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <p className="pv-note" style={{ margin: 0 }}>
+                        {slideLogoPinned
+                          ? 'This slide has its own logo.'
+                          : 'This slide follows the deck’s logo — change anything here to pin it.'}
+                      </p>
+                      {/* Labelled, unlike the other tabs' identical button: this
+                          panel also holds the deck-wide background, and the modal
+                          header carries its own "Follow deck again", so a bare
+                          "Follow deck" here is ambiguous by ear. */}
+                      <button
+                        className="btn ghost pv-reset"
+                        aria-label="Follow the deck’s logo"
+                        disabled={!slideLogoPinned}
+                        onClick={clearSlideLogo}
+                      >
+                        Follow deck
+                      </button>
+                    </div>
+                  )}
+
+                  {scope === 'slide' && (
+                    <label className="pv-check">
+                      <input
+                        type="checkbox"
+                        checked={effLogo.hidden}
+                        onChange={(e) => patchLogo({ hidden: e.target.checked })}
+                      />
+                      <span>No logo on this slide</span>
+                    </label>
+                  )}
+
                   <label className="pv-field wide">
                     <span>Text logo</span>
                     <input
                       className="pv-input"
                       type="text"
                       placeholder="ACME INC"
-                      value={draftTheme.logoText}
-                      disabled={!!draftTheme.logoImage}
-                      onChange={(e) => setDraftTheme((t) => ({ ...t, logoText: e.target.value }))}
+                      value={effLogo.logoText}
+                      disabled={!!effLogo.logoImage || effLogo.hidden}
+                      onChange={(e) => patchLogo({ logoText: e.target.value })}
                     />
                   </label>
 
@@ -1732,14 +2281,14 @@ export function DesignStudio({
                         e.target.value = ''; // allow re-picking the same file
                       }}
                     />
-                    {draftTheme.logoImage ? (
-                      <img className="pv-logo-preview" src={draftTheme.logoImage} alt="Logo preview" />
+                    {effLogo.logoImage ? (
+                      <img className="pv-logo-preview" src={effLogo.logoImage} alt="Logo preview" />
                     ) : (
                       <span className="pv-logo-hint">Drop, paste, or click to browse</span>
                     )}
                   </div>
-                  {draftTheme.logoImage && (
-                    <button className="btn ghost pv-reset" onClick={() => setDraftTheme((t) => ({ ...t, logoImage: null }))}>
+                  {effLogo.logoImage && (
+                    <button className="btn ghost pv-reset" onClick={() => patchLogo({ logoImage: null })}>
                       Remove image logo
                     </button>
                   )}
@@ -1756,11 +2305,12 @@ export function DesignStudio({
                           <button
                             key={anchor}
                             type="button"
-                            className={`pv-anchor ${draftTheme.logoPosition === anchor ? 'active' : ''}`}
+                            className={`pv-anchor ${effLogo.logoPosition === anchor ? 'active' : ''}`}
                             title={LOGO_ANCHOR_LABELS[anchor]}
                             aria-label={LOGO_ANCHOR_LABELS[anchor]}
-                            aria-pressed={draftTheme.logoPosition === anchor}
-                            onClick={() => setDraftTheme((t) => ({ ...t, logoPosition: anchor }))}
+                            aria-pressed={effLogo.logoPosition === anchor}
+                            disabled={effLogo.hidden}
+                            onClick={() => patchLogo({ logoPosition: anchor })}
                           >
                             <span className="pv-anchor-dot" />
                           </button>
@@ -1768,16 +2318,16 @@ export function DesignStudio({
                           <button
                             key="custom"
                             type="button"
-                            className={`pv-anchor pv-anchor-custom ${draftTheme.logoPosition === 'custom' ? 'active' : ''}`}
+                            className={`pv-anchor pv-anchor-custom ${effLogo.logoPosition === 'custom' ? 'active' : ''}`}
                             title="Custom — drag the logo on the preview"
                             aria-label="Custom placement"
-                            aria-pressed={draftTheme.logoPosition === 'custom'}
+                            aria-pressed={effLogo.logoPosition === 'custom'}
+                            disabled={effLogo.hidden}
                             onClick={() =>
-                              setDraftTheme((t) => ({
-                                ...t,
+                              patchLogo({
                                 logoPosition: 'custom',
-                                logoCustom: t.logoCustom ?? { x: 0.5, y: 0.5 },
-                              }))
+                                logoCustom: effLogo.logoCustom ?? { x: 0.5, y: 0.5 },
+                              })
                             }
                           >
                             <PlusIcon size={12} />
@@ -1793,17 +2343,27 @@ export function DesignStudio({
                   {/* Size: a multiple of the base logo, independent of position.
                       Mirrors the corner resize handle on the preview. */}
                   <label className="pv-field wide">
-                    <span>Logo size · {Math.round((draftTheme.logoScale ?? 1) * 100)}%</span>
+                    <span>Logo size · {Math.round(effLogo.logoScale * 100)}%</span>
                     <input
                       type="range"
                       min={LOGO_SCALE_MIN}
                       max={LOGO_SCALE_MAX}
                       step={0.05}
-                      value={draftTheme.logoScale ?? 1}
-                      onChange={(e) => setDraftTheme((t) => ({ ...t, logoScale: Number(e.target.value) }))}
+                      disabled={effLogo.hidden}
+                      value={effLogo.logoScale}
+                      onChange={(e) => patchLogo({ logoScale: Number(e.target.value) })}
                     />
                   </label>
 
+                  {/* The readout and the background image are genuinely deck-wide —
+                      one is a review aid for the whole timeline, the other is the
+                      deck's backdrop — so unlike the logo they stay gated. */}
+                  {scope === 'slide' ? (
+                    <p className="pv-note">
+                      The slide-number readout and the background image are deck-wide — switch to{' '}
+                      <strong>Whole deck</strong> to change them.
+                    </p>
+                  ) : (
                   <label className="pv-check">
                     <input
                       type="checkbox"
@@ -1812,12 +2372,16 @@ export function DesignStudio({
                     />
                     <span>Show slide number &amp; timecode</span>
                   </label>
+                  )}
 
                   {/* ── Background image ──────────────────────────────────────
                       Deck-wide, drawn behind every slide under a scrim. The drop
                       zone reports the uploaded image's pixel size measured
                       against the 1280×720 stage, so "will it fit?" is answered
-                      before Apply rather than discovered in the export. */}
+                      before Apply rather than discovered in the export.
+                      (Per-slide pictures are a different feature — the Content
+                      tab's placed images — so this one stays deck-only.) */}
+                  {scope === 'deck' && (<>
                   <h4 className="pv-group-title" style={{ marginTop: 8 }}>
                     Background image
                   </h4>
@@ -1897,8 +2461,7 @@ export function DesignStudio({
                       </button>
                     </>
                   )}
-                </>
-              )}
+                  </>)}
             </>
           )}
         </div>

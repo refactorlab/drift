@@ -1,14 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { installChromeMock } from '../../test/chromeMock';
 import type { TimedSlide } from '../../core/slideRender';
 
 // Proves the LIBRARY wiring: the gallery is the landing view when saved decks
 // exist, "New" opens the builder, a built deck exposes its name field + the
-// Library link, and that link returns to the gallery. The build itself is faked
-// (the real one needs the Kokoro model); IndexedDB is absent in jsdom, so this
-// exercises the chrome-index + in-memory-state paths, not the IDB persistence
-// (that logic lives in the pure store helpers, covered in presentationStore.test).
+// Library link, and that link returns to the gallery — plus the SAVE MODEL: a
+// built deck is clean, an edit goes to "Unsaved changes" with Save/Discard, and
+// Save takes it back to clean. The build itself is faked (the real one needs the
+// Kokoro model); IndexedDB is fake-indexeddb, so the persistence is real.
 
 const slide = (index: number): TimedSlide => ({
   index,
@@ -73,6 +75,18 @@ async function seed(entries: ReturnType<typeof entry>[]) {
   await chrome.storage.local.set({ [INDEX_KEY]: entries });
 }
 
+/** The title on the deck's gallery card, i.e. what is actually SAVED. Waits for
+ *  the post-build index write, which lands just after "Deck ready". */
+async function savedTitle(): Promise<string | undefined> {
+  let title: string | undefined;
+  await waitFor(async () => {
+    const idx = (await chrome.storage.local.get(INDEX_KEY))[INDEX_KEY] as { title: string }[] | undefined;
+    expect(idx?.length).toBeTruthy();
+    title = idx![0].title;
+  });
+  return title;
+}
+
 async function build() {
   fireEvent.change(await screen.findByPlaceholderText(/headings become slides/i), {
     target: { value: '# Title\n\nSome body text here.' },
@@ -84,6 +98,7 @@ async function build() {
 describe('PresentationTool — library integration', () => {
   beforeEach(() => {
     installChromeMock();
+    globalThis.indexedDB = new IDBFactory(); // a fresh library per test
     globalThis.URL.createObjectURL = vi.fn(() => 'blob:fake');
     globalThis.URL.revokeObjectURL = vi.fn();
   });
@@ -128,5 +143,74 @@ describe('PresentationTool — library integration', () => {
     await build();
     fireEvent.click(screen.getByRole('button', { name: /Library/ }));
     expect(await screen.findByRole('button', { name: /New presentation/ })).toBeTruthy();
+  });
+
+  // ── The save model ────────────────────────────────────────────────────────
+  // A build is what the user ASKED for, so it lands saved; everything they
+  // change afterwards is theirs to commit. These pin the promise that made the
+  // model necessary: looking at a deck, or trying an edit, is never a write.
+
+  it('a freshly built deck is clean — no Save to press', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    await build();
+    expect(screen.getByText('Saved')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Save$/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Discard/ })).toBeNull();
+  });
+
+  it('an edit goes to "Unsaved changes" and offers Save / Discard', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    await build();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Presentation name' }), {
+      target: { value: 'A better name' },
+    });
+    expect(await screen.findByText(/Unsaved changes/i, undefined, { timeout: 3000 })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Save$/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Discard/ })).toBeTruthy();
+  });
+
+  it('Save commits the edit and the studio goes clean again', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    await build();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Presentation name' }), {
+      target: { value: 'Committed name' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /^Save$/ }, { timeout: 3000 }));
+    await waitFor(() => expect(screen.getByText('Saved')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: /^Save$/ })).toBeNull();
+    // …and the gallery card is the committed name, not the pre-edit one.
+    expect(await savedTitle()).toBe('Committed name');
+  });
+
+  it('an unsaved edit does NOT reach the gallery card', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    await build();
+    const before = (await savedTitle())!;
+    fireEvent.change(screen.getByRole('textbox', { name: 'Presentation name' }), {
+      target: { value: 'Only in the draft' },
+    });
+    await screen.findByText(/Unsaved changes/i, undefined, { timeout: 3000 });
+    const after = await savedTitle();
+    expect(after).toBe(before);
+    expect(after).not.toBe('Only in the draft');
+  });
+
+  it('Discard throws the edit away and reloads the saved deck', async () => {
+    const { PresentationTool } = await import('./PresentationTool');
+    render(<PresentationTool />);
+    await build();
+    const saved = (screen.getByRole('textbox', { name: 'Presentation name' }) as HTMLInputElement).value;
+    fireEvent.change(screen.getByRole('textbox', { name: 'Presentation name' }), {
+      target: { value: 'Regrettable name' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /Discard/ }, { timeout: 3000 }));
+    await waitFor(() =>
+      expect((screen.getByRole('textbox', { name: 'Presentation name' }) as HTMLInputElement).value).toBe(saved),
+    );
+    expect(screen.getByText('Saved')).toBeTruthy();
   });
 });

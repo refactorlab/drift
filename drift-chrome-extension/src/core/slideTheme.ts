@@ -10,8 +10,10 @@
 //
 // Pure data + pure merge → no DOM, no React, trivially testable.
 
-import type { SlideLayout, TransitionType, Slide } from './presentation';
+import type { RenderLayout, TransitionType, Slide } from './presentation';
+import { isLockedSizing, type TierAlignment, type TypeSizing } from './slideDesignSystem';
 import type { VisualStyle } from './slideStyles';
+import type { CustomLayoutSpec } from './slideCustomLayout';
 import { resolveTransition, type TransitionSetting } from './slideTransitions';
 
 /** A named starting point. The user can then tweak any colour freely — picking a
@@ -123,6 +125,36 @@ export interface DeckTheme {
   accent3?: string;
   foreground: string;
   fontStack: string;
+  /**
+   * The deck's departure from the LOCKED type scale (slideDesignSystem.tierScale).
+   *
+   * Absent means the canonical 44/27/19/17/13 — which every layout renders at, so
+   * a title is the same size whichever arrangement the slide lands on. This is a
+   * multiplier set, not a size set, precisely so it cannot break that: the global
+   * `scale` moves all five tiers together, and the per-tier trims are clamped
+   * against the tier above them.
+   *
+   * Optional so every deck saved before the scale was locked loads unchanged.
+   */
+  typeSizing?: TypeSizing;
+  /**
+   * Text alignment per tier, where the author has chosen one.
+   *
+   * Absent tiers follow the LAYOUT, which is the right default (a centred lockup
+   * wants its title and headline on one axis) and used to be the only option. See
+   * slideDesignSystem's per-tier alignment note.
+   */
+  tierAlign?: TierAlignment;
+  /**
+   * Which ink the TITLE tier uses — the deck's one typographic colour decision.
+   *
+   * Thirteen of the fourteen layouts set their title in the foreground and
+   * minimal-hero set it in the accent, which was not a decision anybody made; it
+   * was two layouts written on different days. Now it is ONE setting that holds
+   * across every layout, so a deck reads the same whichever arrangement a slide
+   * lands on. Absent means 'foreground', the majority behaviour.
+   */
+  titleInk?: 'foreground' | 'accent';
   /** Default entry animation; a slide may override it. `'auto'` hands the choice
    *  to {@link autoTransition}, which picks per slide from how long that slide is
    *  actually on screen — see slideTransitions for why one value cannot be right
@@ -130,7 +162,17 @@ export interface DeckTheme {
   transition: TransitionSetting;
   /** 'auto' keeps each slide's own (brain-chosen) layout; anything else pins the
    *  whole deck to one arrangement. */
-  layoutMode: 'auto' | SlideLayout;
+  layoutMode: 'auto' | RenderLayout;
+  /**
+   * The DECK's composed arrangement, used by any slide drawn with
+   * {@link import('./presentation').CUSTOM_LAYOUT} that has not composed one of its
+   * own. Absent means the neutral default (slideCustomLayout.DEFAULT_CUSTOM_SPEC).
+   *
+   * Deck-level as well as per-slide because a bespoke arrangement is usually a
+   * house style, not a one-off: pinning `layoutMode` to Custom and defining it once
+   * applies it to the whole deck, exactly like pinning any other layout.
+   */
+  customLayout?: CustomLayoutSpec;
   spring: SpringConfig;
   /** Frames of delay between staggered elements (bullets, cards). Only consulted
    *  when an element has no narration cue to follow (see `revealMode`). */
@@ -180,6 +222,12 @@ export const DEFAULT_THEME: DeckTheme = {
   accent: '#6366f1',
   foreground: '#f8fafc',
   fontStack: FONT_CHOICES[0].stack,
+  // Absent, not `{}`: "the locked scale" is the absence of a departure from it.
+  typeSizing: undefined,
+  // Absent, not `{}`: "follow the layout" is the absence of an override, exactly as
+  // for the type scale above.
+  tierAlign: undefined,
+  titleInk: 'foreground',
   transition: 'auto',
   layoutMode: 'auto',
   spring: DEFAULT_SPRING,
@@ -284,8 +332,17 @@ export interface ResolvedStyle {
   accent2?: string;
   accent3?: string;
   foreground: string;
-  layout: SlideLayout;
+  layout: RenderLayout;
   transition: TransitionType;
+  /** Resolved type sizing (override → deck → the locked scale). The renderer
+   *  turns this into a {@link import('./slideDesignSystem').TierScale} once per
+   *  frame and threads it to the layout, so no layout picks its own sizes. */
+  typeSizing?: TypeSizing;
+  /** Resolved per-tier alignment (override → deck → absent = follow the layout). */
+  tierAlign?: TierAlignment;
+  /** Resolved title ink. Always concrete, so a layout never has to know the
+   *  default — it just fills with `style.titleInk === 'accent' ? accent : fg`. */
+  titleInk: 'foreground' | 'accent';
 }
 
 /**
@@ -309,6 +366,10 @@ export function resolveSlideStyle(slide: ResolvableSlide, theme: DeckTheme): Res
     accent3: o.accent3 ?? theme.accent3,
     foreground: o.foreground ?? theme.foreground,
     layout,
+    // Whole-value inheritance, not a field merge — see SlideOverrides.typeSizing.
+    typeSizing: o.typeSizing ?? theme.typeSizing,
+    tierAlign: o.tierAlign ?? theme.tierAlign,
+    titleInk: o.titleInk ?? theme.titleInk ?? 'foreground',
     transition:
       o.transition ??
       resolveTransition(theme.transition, {
@@ -323,4 +384,66 @@ export function resolveSlideStyle(slide: ResolvableSlide, theme: DeckTheme): Res
 /** True when the slide pins anything of its own (drives the "customised" badge). */
 export function hasOverrides(slide: Pick<Slide, 'overrides'>): boolean {
   return Object.values(slide.overrides ?? {}).some((v) => v !== undefined);
+}
+
+// ── The per-slide logo ───────────────────────────────────────────────────────
+//
+// The brand mark used to be deck-wide only, which is the right default and the
+// wrong ceiling: a title slide wants the lockup large and centred, a partner slide
+// wants the partner's mark, a full-bleed photo slide wants none. It resolves the
+// same way colours do — override, else deck — with one addition, `logoHidden`,
+// because `undefined` already means "follow the deck" and therefore cannot also
+// mean "no logo on this one".
+
+/** The logo settings ONE slide renders with. `image` is still the data URI here;
+ *  the renderer swaps in the decoded bitmap. */
+export interface ResolvedLogo {
+  hidden: boolean;
+  text: string;
+  image: string | null;
+  position: LogoPosition;
+  scale: number;
+  custom?: { x: number; y: number };
+}
+
+export function resolveSlideLogo(slide: Pick<Slide, 'overrides'>, theme: DeckTheme): ResolvedLogo {
+  const o = slide.overrides ?? {};
+  return {
+    hidden: o.logoHidden === true,
+    text: o.logoText ?? theme.logoText,
+    // `!== undefined` rather than `??`: a slide may pin logoImage to NULL to drop
+    // the deck's picture mark here (falling back to whatever text logo is set),
+    // and `??` would read that null as "unset" and put the picture straight back.
+    image: o.logoImage !== undefined ? o.logoImage : theme.logoImage,
+    position: o.logoPosition ?? theme.logoPosition,
+    scale: o.logoScale ?? theme.logoScale ?? 1,
+    custom: o.logoCustom ?? theme.logoCustom,
+  };
+}
+
+/** Does this slide pin type sizing of its own? Drives the Type tab's "Follow
+ *  deck" affordance. A sizing set that is all-1s counts as NOT pinned: it renders
+ *  identically to the locked scale, so calling it an override would light the
+ *  badge on a slide the user has effectively left alone. */
+export function hasTypeOverride(slide: Pick<Slide, 'overrides'>): boolean {
+  const o = slide.overrides ?? {};
+  return (
+    (o.typeSizing !== undefined && !isLockedSizing(o.typeSizing)) ||
+    o.titleInk !== undefined ||
+    (o.tierAlign !== undefined && Object.values(o.tierAlign).some((v) => v !== undefined))
+  );
+}
+
+/** Does this slide pin any logo setting of its own? Drives the modal's
+ *  "Follow deck" affordance, so it must list every logo override field. */
+export function hasLogoOverride(slide: Pick<Slide, 'overrides'>): boolean {
+  const o = slide.overrides ?? {};
+  return (
+    o.logoHidden !== undefined ||
+    o.logoText !== undefined ||
+    o.logoImage !== undefined ||
+    o.logoPosition !== undefined ||
+    o.logoScale !== undefined ||
+    o.logoCustom !== undefined
+  );
 }

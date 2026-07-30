@@ -769,8 +769,13 @@ export type ProgressCursor = { base: number; total: number; report: (p: BatchPro
 
 /** One fresh {@link Mp3Encoder} over a sequence of PCM chunks → a gapless MP3.
  *  The single-encoder-per-file invariant lives here now; feeding all sections'
- *  PCM through ONE encoder is what keeps section seams gapless. */
-function encodePcmChunks(chunks: Int16Array[], sampleRate: number, kbps: number): Blob {
+ *  PCM through ONE encoder is what keeps section seams gapless.
+ *
+ *  Exported for the Illustrator export, which cuts the deck's PCM into per-slide
+ *  stems. Each stem is a separate FILE, so each gets its own encoder — which is
+ *  what calling this per stem already gives you, and why the gapless invariant
+ *  above is not in tension with that use. */
+export function encodePcmChunks(chunks: Int16Array[], sampleRate: number, kbps: number): Blob {
   const encoder = new Mp3Encoder(1, sampleRate, kbps);
   const frames: Uint8Array[] = [];
   const BLOCK = 1152; // one MPEG frame; lamejs buffers partials across calls

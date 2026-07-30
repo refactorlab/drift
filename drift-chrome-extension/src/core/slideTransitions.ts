@@ -33,7 +33,7 @@
 //
 // Pure + framework-free → unit-tested in isolation (slideTransitions.test.ts).
 
-import type { SlideLayout, TransitionType } from './presentation';
+import type { RenderLayout, TransitionType } from './presentation';
 
 /**
  * How long each transition takes to visually SETTLE, in seconds — measured as
@@ -120,7 +120,7 @@ const POOL: TransitionType[] = [
  * feature-grid and split-columns are deliberately absent: they carry no inherent
  * direction, so they take the rotation and give the deck its variety.
  */
-const LAYOUT_AFFINITY: Partial<Record<SlideLayout, TransitionType>> = {
+const LAYOUT_AFFINITY: Partial<Record<RenderLayout, TransitionType>> = {
   'process-flow': 'slide-left',
   comparison: 'fade-zoom',
   'data-focus': 'zoom-in',
@@ -135,7 +135,11 @@ const TITLE_CARD_PREFERENCE: TransitionType = 'zoom-in';
 /** What auto needs to know about a slide. All optional but `layout`, so an
  *  untimed slide (a Design Studio thumbnail, a deck mid-build) still resolves. */
 export interface TransitionContext {
-  layout: SlideLayout;
+  /** Any layout the renderer can draw — a preset or the user-composed one. A
+   *  custom arrangement has no inherent direction (its author chose the
+   *  composition, so we cannot infer what the motion should reinforce), so it
+   *  simply falls through to the index rotation. */
+  layout: RenderLayout;
   /** Seconds on screen. Undefined means "not timed yet" — see `affordable`. */
   duration?: number;
   index?: number;

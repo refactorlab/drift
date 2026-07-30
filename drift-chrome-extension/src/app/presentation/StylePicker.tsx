@@ -19,6 +19,7 @@ import { applyVisualStyle, matchesVisualStyle, type DeckTheme } from '../../core
 import type { TimedSlide } from '../../core/slideRender';
 import { SlideThumb } from './SlideThumb';
 import { SparkleIcon, PencilIcon } from '../../ui/icons';
+import type { VectorIcon } from '../../core/iconVector';
 
 /** A stand-in slide for the pre-build picker: enough content that every layout
  *  and every backdrop has something to show, short enough to read at 148px. */
@@ -27,6 +28,9 @@ export const SAMPLE_SLIDE: TimedSlide = {
   sectionIndex: 0,
   title: 'Your headline here',
   headline: 'A one-line framing of the section.',
+  // The swatch carries a subhead because every style now renders three tiers, and a
+  // sample with two cannot show what picking a style does to the third.
+  subhead: 'And the quieter line beneath it.',
   bullets: ['First supporting point.', 'Second supporting point.'],
   iconKeywords: ['shield', 'database'],
   layout: 'feature-grid',
@@ -47,6 +51,9 @@ export interface StylePickerProps {
   /** What each card draws. Defaults to {@link SAMPLE_SLIDE}. */
   slide?: TimedSlide;
   icons?: Map<string, HTMLImageElement>;
+  /** Vector icon artwork, preferred over `icons` by the renderer. Optional for
+   *  the same reason `icons` is: a style card is legible without any icon. */
+  iconVectors?: Map<string, VectorIcon>;
   logo?: HTMLImageElement | null;
   /** The style auto-select would land on, so the Auto card can name it. */
   autoPick?: VisualStyle;
@@ -72,6 +79,7 @@ export function StylePicker({
   onChange,
   slide = SAMPLE_SLIDE,
   icons = NO_ICONS,
+  iconVectors,
   logo = null,
   autoPick,
   autoUsesBrain = false,
@@ -138,6 +146,7 @@ export function StylePicker({
           slide={slide}
           theme={applyVisualStyle(theme, s)}
           icons={icons}
+          iconVectors={iconVectors}
           logo={logo}
           width={width}
           label={s.name}

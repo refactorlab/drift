@@ -9,10 +9,19 @@
 // timestamp once. Both paths call the same function with a number of seconds.
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { renderFrame, STAGE_WIDTH, STAGE_HEIGHT, activeSlideAt, type TimedSlide, type RenderAssets } from '../../core/slideRender';
+import {
+  renderFrame,
+  STAGE_WIDTH,
+  STAGE_HEIGHT,
+  SAFE_X,
+  SAFE_Y,
+  activeSlideAt,
+  type TimedSlide,
+  type RenderAssets,
+} from '../../core/slideRender';
 import { formatTimecode } from '../../core/slideTiming';
 import { SlideGifOverlay } from './SlideGifOverlay';
-import { PlayIcon, PauseIcon, SkipBackIcon, SkipForwardIcon } from '../../ui/icons';
+import { PlayIcon, PauseIcon, SkipBackIcon, SkipForwardIcon, SafeAreaIcon } from '../../ui/icons';
 
 export interface DeckStageProps {
   slides: TimedSlide[];
@@ -42,6 +51,7 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
   const rafRef = useRef(0);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [showSafeArea, setShowSafeArea] = useState(false);
 
   const total = slides.length ? slides[slides.length - 1].end : 0;
 
@@ -218,6 +228,19 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
         {/* GIFs on the current slide loop natively as DOM <img> over the canvas
             (canvas2d can't loop one); positioned on the same normalised boxes. */}
         <SlideGifOverlay images={current?.images} className="pv-gif-fill" />
+
+        {/* The frame guide. DOM chrome rather than a canvas draw, on purpose:
+            painting it into the canvas would put it one screen-capture away from
+            an exported frame, and it would have to be re-drawn on every tick.
+            Insets are computed FROM the renderer's own constants, so the guide
+            can never claim a margin the layouts aren't actually keeping. */}
+        {showSafeArea && (
+          <div
+            className="pv-safe-guide"
+            style={{ inset: `${(SAFE_Y / STAGE_HEIGHT) * 100}% ${(SAFE_X / STAGE_WIDTH) * 100}%` }}
+            aria-hidden="true"
+          />
+        )}
       </div>
 
       <audio
@@ -279,6 +302,18 @@ export function DeckStage({ slides, assets, audioUrl, activeIndex, onActiveIndex
         <span className="pv-time">
           {formatTimecode(time).slice(3, 8)} / {formatTimecode(total).slice(3, 8)}
         </span>
+
+        {/* A designer's guide, not a playback control — hence the far end of the
+            row, past the timecode, and a pressed state rather than a label. */}
+        <button
+          className={`iconbtn ${showSafeArea ? 'on' : ''}`}
+          onClick={() => setShowSafeArea((v) => !v)}
+          aria-pressed={showSafeArea}
+          title={showSafeArea ? 'Hide the safe area' : 'Show the safe area — the margin every layout keeps'}
+          aria-label="Show the safe area"
+        >
+          <SafeAreaIcon size={16} />
+        </button>
       </div>
 
       {/* Slide dots — a compact, centred page indicator (a "pager pod") that hugs

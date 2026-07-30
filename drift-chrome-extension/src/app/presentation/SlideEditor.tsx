@@ -11,12 +11,18 @@ import { hasOverrides } from '../../core/slideTheme';
 import { formatTimecode } from '../../core/slideTiming';
 import type { TimedSlide } from '../../core/slideRender';
 import { CloseIcon, PlusIcon, TrashIcon } from '../../ui/icons';
+import { AutoTextarea } from './AutoTextarea';
 import { RawTextSplitter } from './RawTextSplitter';
+import { SlideIconFields } from './SlideIconFields';
 import type { HighlightSpan } from '../../core/slideSplit';
 
 export interface SlideEditorProps {
   slide: TimedSlide;
   onChange: (patch: Partial<TimedSlide>) => void;
+  /** Artwork the icon picker has already fetched. Handing it to the deck is what
+   *  makes a picked icon appear on the slide immediately instead of at the next
+   *  build — see PresentationTool.learnIcon. */
+  onLearnIcon?: (name: string, svg: string) => void;
   /** How many slides the deck has (so the last slide hides its transition input
    *  and Remove is disabled at one slide). */
   slideCount: number;
@@ -40,6 +46,7 @@ export interface SlideEditorProps {
 export function SlideEditor({
   slide,
   onChange,
+  onLearnIcon,
   slideCount,
   deckTotal,
   onSetEnd,
@@ -88,12 +95,19 @@ export function SlideEditor({
 
         <label className="pv-field wide">
           <span>Headline</span>
-          <input
-            className="pv-input"
-            type="text"
-            value={slide.headline}
-            onChange={(e) => onChange({ headline: e.target.value })}
-          />
+          <AutoTextarea value={slide.headline} onChange={(e) => onChange({ headline: e.target.value })} />
+          <span className="pv-hint">
+            Bold, with the accent rule under it. Write as much as the point needs — the slide reflows around it.
+          </span>
+        </label>
+
+        {/* The third tier, offered here as well as in the design studio: this panel
+            is a live editing surface, and a field that exists in one editor and not
+            the other is a field people lose work in. */}
+        <label className="pv-field wide">
+          <span>Subhead</span>
+          <AutoTextarea value={slide.subhead ?? ''} onChange={(e) => onChange({ subhead: e.target.value })} />
+          <span className="pv-hint">The quiet third line. Leave it empty if the headline says it all.</span>
         </label>
 
         <div className="pv-field wide">
@@ -131,19 +145,18 @@ export function SlideEditor({
           </p>
         </div>
 
-        <label className="pv-field wide">
-          <span>Icon keywords</span>
-          <input
-            className="pv-input"
-            type="text"
-            value={slide.iconKeywords.join(', ')}
-            placeholder="shield, database, clock"
-            onChange={(e) => onChange({ iconKeywords: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })}
-          />
-        </label>
-        <p className="pv-note">
-          Icons are looked up on Iconify when the deck is built — rebuild to fetch artwork for new keywords.
-        </p>
+        {/* Icons are PICKED, not described. The old control took keywords and
+            resolved them at build time, so the only way to see what you'd got
+            was to rebuild — see SlideIconFields for the whole story. */}
+        <SlideIconFields
+          iconKeywords={slide.iconKeywords}
+          bullets={slide.bullets}
+          suggestFrom={`${slide.title} ${slide.headline}`}
+          onChange={(iconKeywords, learned) => {
+            onChange({ iconKeywords });
+            if (learned) onLearnIcon?.(learned.name, learned.svg);
+          }}
+        />
       </section>
 
       {/* ── Timing & slides ──────────────────────────────────────────────

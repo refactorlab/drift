@@ -28,8 +28,8 @@ export function renderDeckThumbnail(
 ): string | null {
   if (typeof document === 'undefined') return null;
   // Wrapped whole: jsdom (tests) THROWS on getContext rather than returning null,
-  // and this runs inside the debounced auto-save — a throw here must never reject
-  // it. Any failure just means "no thumbnail this time".
+  // and this runs inside the debounced save/backfill — a throw here must never
+  // reject it. Any failure just means "no thumbnail this time".
   try {
     const full = document.createElement('canvas');
     full.width = STAGE_WIDTH;

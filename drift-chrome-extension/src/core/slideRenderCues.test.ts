@@ -104,10 +104,22 @@ describe('renderFrame — narration cues', () => {
   it('holds a bullet back until its own words are spoken', () => {
     const slides = deck();
     const early = renderAt(slides, 0.2);
-    // Bullet 1 is anchored at ~4s, so at 0.2s it must not be on screen.
-    expect(alphaOf(early, 'Alpha')).toBeGreaterThan(0.1);
+    // Bullets 2 and 3 are anchored at ~4s and ~8s, so at 0.2s neither is on screen.
     expect(alphaOf(early, 'Bravo')).toBeLessThan(0.05);
     expect(alphaOf(early, 'Charlie')).toBeLessThan(0.05);
+  });
+
+  it('gives the header its beat before the FIRST point lands', () => {
+    // Bullet 1's words open the narration, so it anchors at the slide's own start —
+    // and drawing it there put the title, the headline, the rule and the first point
+    // on one frame, which reads as the slide arriving rather than as choreography.
+    // The header's beat is a floor on the points; see slideChoreography.HEADER_BEAT.
+    const slides = deck();
+    const entrance = renderAt(slides, 0.15);
+    expect(alphaOf(entrance, 'Leases')).toBeGreaterThan(0.1);
+    expect(alphaOf(entrance, 'Alpha')).toBeLessThan(0.05);
+    // …and it is a beat, not a delay: the point is on screen a moment later.
+    expect(alphaOf(renderAt(slides, 1.2), 'Alpha')).toBeGreaterThan(0.5);
   });
 
   it('reveals each bullet as the narration reaches it', () => {
@@ -139,9 +151,22 @@ describe('renderFrame — reveal modes', () => {
 
   it("'stagger' ignores the cues and uses the fixed frame rhythm", () => {
     const theme = { ...DEFAULT_THEME, revealMode: 'stagger' as const, staggerFrames: 4 };
-    // At 0.6s (18 frames) the third bullet's 8-frame offset has long elapsed,
-    // even though its narration does not start until 8s.
-    expect(alphaOf(renderAt(deck(), 0.6, theme), 'Charlie')).toBeGreaterThan(0.5);
+    // At 1.5s (45 frames) the third bullet's stagger offset has long elapsed, even
+    // though its NARRATION does not start until 8s — which is the whole claim of this
+    // mode. The offset counts the header's steps too (a title and a headline here, so
+    // the points start at step 2): see slideRender.staggerOrdinal, which exists
+    // because half the layouts used to pass 0 for their first point and land it on
+    // the slide's own entrance spring.
+    expect(alphaOf(renderAt(deck(), 1.5, theme), 'Charlie')).toBeGreaterThan(0.5);
+  });
+
+  it("'stagger' still gives the header its beat before the first point", () => {
+    // The no-narration twin of the ENTRANCE_BEAT rule: with no clock to follow there
+    // is still an order to respect, and the first point is not part of the entrance.
+    const theme = { ...DEFAULT_THEME, revealMode: 'stagger' as const, staggerFrames: 8 };
+    const entrance = renderAt(deck(), 0.1, theme);
+    expect(alphaOf(entrance, 'Leases')).toBeGreaterThan(0.1);
+    expect(alphaOf(entrance, 'Alpha')).toBeLessThan(0.05);
   });
 
   it('renders a cue-less slide EXACTLY as it did before choreography existed', () => {
