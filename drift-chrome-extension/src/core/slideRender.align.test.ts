@@ -186,14 +186,71 @@ describe('per-tier text alignment', () => {
   it('anchors a RIGHT-aligned tier on the frames right edge', () => {
     const { draws } = render('bullet-list', { subhead: 'right' });
     const span = extentOf(draws, SUBHEAD)!;
-    // Right-aligned means the block ENDS at its measure's right edge. The measure is
-    // §3's readable width, which is narrower than the frame — so the assertion is that
-    // it ends where the title's measure does, not at the stage edge.
-    const title = extentOf(draws, TITLE)!;
-    expect(span[1]).toBeGreaterThan(title[0]);
-    expect(span[1]).toBeLessThanOrEqual(SAFE_RIGHT + 1);
+    // Right-aligned means the block ends ON the frame's right edge. §3 narrows the
+    // MEASURE the subhead wraps in, and that narrowing used to move the anchor too —
+    // so a right-aligned block stopped short of the edge by however much its measure
+    // had been trimmed, and the shorter the type the further short it stopped. The
+    // column is now positioned inside the box by its own alignment, so the edge is
+    // the edge at every size.
+    expect(span[1]).toBeCloseTo(SAFE_RIGHT, 0);
     // …and it is no longer on the left rail.
     expect(span[0]).toBeGreaterThan(SAFE_LEFT + 1);
+  });
+
+  // ── THE AXIS IS NOT A FUNCTION OF THE TYPE SIZE ────────────────────────────
+  //
+  // The reported defect: "the sizing adjustment on the headline causes it to break
+  // alignment, forcing it to be left justified when you reduce the size down."
+  //
+  // It was exact. A tier's block was left at `box.x` and given the NARROWED readable
+  // measure as its width, and `alignAnchor` centres on `x + w/2` — so the axis was
+  // the centre of the measure rather than of the box, and the measure shrinks with
+  // the type. On the reference stage a centred headline anchored at 640 (correct) at
+  // ×1.3, 628.9 at ×1.0 and 472.9 at ×0.7: a slider that silently slid the block
+  // 167px off-axis, while the accent rule under it — placed off the full box — stayed
+  // centred and made the headline look like it had gone left-aligned on its own.
+  //
+  // Stated across every layout and both movable axes, because the failure was in the
+  // shared planner and would come back in exactly the same place.
+  describe('alignment survives the size dial', () => {
+    const SIZES = [0.7, 0.85, 1, 1.15, 1.3] as const;
+
+    /** The midpoint of a tier's drawn span, at one per-tier multiplier. */
+    const centreAt = (layout: SlideLayout, tier: 'title' | 'headline' | 'subhead', text: string, mult: number) => {
+      const { ctx, draws } = measuringContext();
+      renderFrame(ctx, [{ ...slide(layout, { [tier]: 'center' }), overrides: { tierAlign: { [tier]: 'center' }, typeSizing: { [tier]: mult } } } as TimedSlide], 30, assets);
+      return extentOf(draws.filter(isBody), text);
+    };
+
+    it.each(['bullet-list', 'feature-grid', 'minimal-hero', 'data-focus'] as const)(
+      '%s keeps a centred tier on the axis at every size',
+      (layout) => {
+        for (const [tier, text] of [['title', TITLE], ['headline', HEADLINE], ['subhead', SUBHEAD]] as const) {
+          for (const mult of SIZES) {
+            const span = centreAt(layout as SlideLayout, tier, text, mult);
+            if (!span) continue;
+            expect((span[0] + span[1]) / 2, `${layout}/${tier} ×${mult} drifted off the axis`).toBeCloseTo(
+              STAGE_WIDTH / 2,
+              0,
+            );
+          }
+        }
+      },
+    );
+
+    it('keeps a RIGHT-aligned tier on the right edge at every size', () => {
+      for (const mult of SIZES) {
+        const { ctx, draws } = measuringContext();
+        renderFrame(
+          ctx,
+          [{ ...slide('bullet-list'), overrides: { tierAlign: { subhead: 'right' }, typeSizing: { subhead: mult } } } as TimedSlide],
+          30,
+          assets,
+        );
+        const span = extentOf(draws.filter(isBody), SUBHEAD)!;
+        expect(span[1], `subhead ×${mult} fell short of the right edge`).toBeCloseTo(SAFE_RIGHT, 0);
+      }
+    });
   });
 
   it('takes the accent rule with the HEADLINE it underlines', () => {

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Harness — slide renderer</title>
+    <style>
+      body { margin: 0; padding: 16px; background: #f4f4f5; font: 13px -apple-system, system-ui, sans-serif; }
+      #stack { display: flex; flex-wrap: wrap; gap: 10px; }
+      figure { margin: 0; }
+      figcaption { font: 600 11px -apple-system, system-ui, sans-serif; color: #3f3f46; margin-bottom: 3px; }
+      canvas { width: 420px; height: 236px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14); display: block; }
+      /* min(), not a fixed 900: a spec that narrows the viewport to a phone width is
+         asking what the COURSE does at 390px, and a host stuck at 900 would answer
+         with the harness's own horizontal scrollbar. */
+      #course { width: min(900px, 100%); height: 520px; }
+    </style>
+  </head>
+  <body>
+    <div id="stack"></div>
+    <div id="course"></div>
+    <script type="module" src="./slides.ts"></script>
+  </body>
+</html>

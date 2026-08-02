@@ -854,6 +854,21 @@ describe('the Type tab', () => {
     expect(screen.getByText(/Headline · 27px/)).toBeTruthy(); // untouched
   });
 
+  // A tier pushed past the one above it stops moving — the hierarchy working, and
+  // indistinguishable from a broken slider, since from then on the only thing that
+  // changes its size is the OTHER tier's dial. That is what "why is the bullet points
+  // increasing in size when I slide their size down" looks like from the outside.
+  it('says which tier is holding another at its ceiling', () => {
+    mount();
+    goToType();
+    expect(screen.queryByText(/held at the/i)).toBeNull();
+    fireEvent.change(screen.getByRole('slider', { name: /Bullets size/i }), { target: { value: '1.3' } });
+    expect(screen.getByText(/held at the subhead/i)).toBeTruthy();
+    // Raise the ceiling and the dial is live again.
+    fireEvent.change(screen.getByRole('slider', { name: /Subhead size/i }), { target: { value: '1.3' } });
+    expect(screen.queryByText(/held at the/i)).toBeNull();
+  });
+
   it('routes the title ink through the theme, so every layout agrees on it', () => {
     const { onApply } = mount();
     toDeck();

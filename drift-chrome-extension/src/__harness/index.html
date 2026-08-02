@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Course runtime harness</title>
+    <style>
+      body { margin: 0; font: 14px/1.5 -apple-system, system-ui, sans-serif; background: #0d1117; color: #e6edf3; }
+      #layout { display: grid; grid-template-columns: 340px 1fr; min-height: 100vh; }
+      /* Below 900px the sidebar is hidden so the STAGE gets the full viewport. Without
+         this, a 460px window left the course 120px of room and the measurements were
+         about the harness, not the runtime. */
+      @media (max-width: 900px) { #layout { grid-template-columns: 1fr; } #side { position: fixed; left: -9999px; } }
+      #side { padding: 12px; border-right: 1px solid #30363d; }
+      #side h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; color: #8b949e; }
+      /* Stands in for the studio's editor field, so the focus check is realistic. */
+      #prompt { width: 100%; font: inherit; padding: 8px; background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; field-sizing: content; min-height: 2.6em; max-height: 11em; }
+      #stage { display: flex; }
+      #host { flex: 1; min-width: 0; display: flex; }
+      #results { padding: 12px; font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; }
+      .pass { color: #3fb950; }
+      .fail { color: #f85149; }
+    </style>
+  </head>
+  <body>
+    <div id="layout">
+      <div id="side">
+        <h2>Editor field (focus target)</h2>
+        <textarea id="prompt" rows="2">Where is it based?</textarea>
+        <div id="results"></div>
+      </div>
+      <div id="stage"><div id="host"></div></div>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

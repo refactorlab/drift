@@ -17,3 +17,11 @@ public/ort/
 # Bundled Kokoro model + meta (large; staged from HF via scripts/stage-kokoro.mjs)
 public/models/
 public/kokoro.meta.json
+
+# Real-browser course harness fixture (generate with the ffmpeg command in src/__harness/main.ts)
+src/__harness/public/*.mp4
+
+# Playwright (browser suite — local only, see e2e/playwright.config.ts). Both are
+# failure artefacts: nothing is written when the run is green.
+test-results/
+playwright-report/

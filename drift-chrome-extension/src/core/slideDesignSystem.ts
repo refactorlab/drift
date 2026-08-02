@@ -438,6 +438,18 @@ export interface TierStyle {
   role: 'title' | 'headline' | 'body' | 'label';
   /** Lines it may run to. */
   maxLines: number;
+  /**
+   * The tier ABOVE that is currently capping this one, or undefined when the tier is
+   * rendering at the size its own dial asks for.
+   *
+   * Reported rather than merely applied because the clamp is invisible from the
+   * outside and looks exactly like a broken control: a bullets dial pushed past its
+   * subhead stops changing the number, and then moving the SUBHEAD moves the bullets
+   * — which reads as "why did the bullets get bigger when I didn't touch them". The
+   * hierarchy is right and stays; what was missing is the editor being able to say
+   * so. Nothing in the renderer reads this.
+   */
+  clampedBy?: Tier;
 }
 
 export type TierScale = Record<Tier, TierStyle>;
@@ -458,17 +470,21 @@ export function tierScale(sizing: TypeSizing = {}, width: number = CANVAS.width)
   const base = titleSize(width) * clampSizing(sizing.scale);
   const out = {} as TierScale;
   let ceiling = Infinity;
+  let above: Tier | undefined;
   for (const tier of TIER_ORDER) {
     const raw = Math.round(base * TIER_RATIO[tier] * clampSizing(sizing[tier]));
-    const px = Math.min(Math.max(TIER_MIN_PX[tier], raw), ceiling);
+    const wanted = Math.max(TIER_MIN_PX[tier], raw);
+    const px = Math.min(wanted, ceiling);
     out[tier] = {
       tier,
       px,
       lead: Math.round(px * TIER_LEADING[tier]),
       role: TIER_ROLE[tier],
       maxLines: TIER_MAX_LINES[tier],
+      ...(px < wanted && above ? { clampedBy: above } : {}),
     };
     ceiling = px;
+    above = tier;
   }
   return out;
 }
@@ -507,6 +523,32 @@ export function bodyRamp(base: number = TIERS.body.px, floor: number = TIER_MIN_
   const out: number[] = [];
   for (let px = top; px >= floor; px--) out.push(px);
   return out;
+}
+
+/**
+ * The POINTS, set at another tier's weight in the hierarchy — spotlight's spotlit
+ * sentences at display size, stat-trio's captions one notch up from body copy.
+ *
+ * ── WHY NOT JUST READ THE OTHER TIER ────────────────────────────────────────
+ *
+ * Those two layouts did exactly that (`bodyRamp(tiers.title.px)`,
+ * `bodyRamp(tiers.subhead.px)`) and the intent was right: the points ARE the display
+ * element on a spotlight, and a metrics caption is not body copy. What it cost was
+ * the author's control — the Bullets dial moved nothing on either layout, measured
+ * flat at 20px and 19px across the entire 0.7 → 1.3 range, while the SPACING around
+ * them still changed. A slider that visibly does something other than what it says
+ * is worse than one that is missing: "the size adjustment rules need to work exactly
+ * as intended across all layout types otherwise they're pointless".
+ *
+ * A tier is a RATIO, not a size, so the fix is to keep the ratio and change what it
+ * is a ratio OF. The points start from their own tier — the one the Bullets dial
+ * moves — and are promoted by the ratio between the two tiers. At the locked scale
+ * that is arithmetically the other tier's size (17 × 1 ÷ 0.386 = 44 = the title;
+ * 17 × 0.43 ÷ 0.386 = 19 = the subhead), so an untouched deck renders to the pixel
+ * as before, and the dial now moves the points on every layout.
+ */
+export function promotedBody(tier: Tier, tiers: TierScale = TIERS): number {
+  return Math.max(TIER_MIN_PX.body, Math.round((tiers.body.px * TIER_RATIO[tier]) / TIER_RATIO.body));
 }
 
 /** Level names, and the map onto the renderer's existing font ROLES — so wiring
@@ -611,6 +653,39 @@ export function pointGap(lineHeightPx: number, mult: number | undefined = 1): nu
  * separate externally), and a caller that reached for one without the other is
  * how a layout ends up with a subhead closer to the grid than to its own title.
  */
+/**
+ * The body size the LAYOUT's rhythm is measured in — the locked tier moved by the
+ * GLOBAL scale only, never by the per-tier trim.
+ *
+ * ── WHY THE RHYTHM CANNOT READ THE TRIM: a dial that resizes its own container ──
+ *
+ * `TierGaps.content` is the air between the header and the points, and §3 states it
+ * in the points' own rhythm — which is right, and which quietly made the Bullets
+ * slider a LAYOUT dial as well as a type dial. Turning the points down shrank that
+ * gap, the gap is what the content band starts below, so the band grew — and every
+ * layout fits its points to the band it is given. On a slide dense enough for the fit
+ * to be the binding constraint rather than the tier, the extra room bought back a
+ * whole size step: process-flow at six points measured 12 / 14 / 15 / 14 / 14 / 14 /
+ * 14 px across multipliers 0.7 → 1.3, so dragging from 1.0 DOWN to 0.9 made the
+ * bullets BIGGER. That is the reported "why is the bullet points increasing in size
+ * when I slide their size down", and it is not a bug in any layout: it is a feedback
+ * loop, and no amount of care inside the loop makes it monotone.
+ *
+ * So the loop is cut where it closes. The composition's spacing belongs to the DECK's
+ * scale — the global size preset moves it, as it moves everything — and the per-tier
+ * trim changes only the type it is applied to. A slider then does exactly what it
+ * says: down is smaller, up is bigger, on every layout at every density.
+ *
+ * Unchanged for every deck that has not touched a per-tier dial, which is the whole
+ * corpus: at trim 1 this IS `tierScale(sizing).body.px`.
+ */
+export function spacingBody(sizing: TypeSizing = {}, width: number = CANVAS.width): number {
+  return Math.max(
+    TIER_MIN_PX.body,
+    Math.round(titleSize(width) * clampSizing(sizing.scale) * TIER_RATIO.body),
+  );
+}
+
 export interface TierGaps {
   /** Title block → headline. Half a title line: they are ONE header block, and a
    *  full line of air between them reads as two unrelated statements. */
@@ -629,11 +704,16 @@ export interface TierGaps {
   paragraph: number;
 }
 
-export function tierGaps(t: TierScale = TIERS): TierGaps {
+export function tierGaps(t: TierScale = TIERS, refBody: number = t.body.px): TierGaps {
   return {
     header: Math.round(t.title.lead * 0.5),
     rule: Math.round(t.headline.px * 0.5),
-    content: Math.round(t.body.px * 1.75),
+    // The one gap measured against a REFERENCE body size rather than the rendered
+    // one — see spacingBody. It is the gap the content band starts below, so a gap
+    // that read the Bullets trim would let that trim resize the band its own points
+    // are fitted into. Defaults to the rendered size, so every existing caller (and
+    // every deck at trim 1) is unchanged.
+    content: Math.round(refBody * 1.75),
     paragraph: t.body.lead,
   };
 }
@@ -768,6 +848,45 @@ export function chromeToCopyGap(chromeSize: number, copyFontPx: number, max = In
   const byChrome = chromeSize * CHROME_GAP_RATIO;
   const byCopy = copyFontPx * (LEADING.l3 - 1);
   return Math.round(Math.min(Math.max(byChrome, byCopy), max));
+}
+
+/**
+ * The air a BRAND MARK keeps from the composition it stands over — as above, so below.
+ *
+ * ── WHY THE MARK WAS BOTH TOO CLOSE AND TOO FAR, AT ONCE ────────────────────
+ *
+ * It was a CONSTANT, and worse, two different constants depending on how the mark got
+ * where it is. A mark on a named anchor cleared §1's `elementPad` — 51px on this stage,
+ * the minimum between two UNRELATED elements — and a mark the user had dragged cleared
+ * {@link lockupGap}, 20px, the optical floor. Neither one reads the mark. Measured
+ * across half-size to triple-size marks the anchored gap was 51px at every single size
+ * and the dragged gap 20px at every single size, which is exactly the reported
+ * "either it's too close or too far from the text elements": 51px under a 24px mark is
+ * a hole, 20px under a 92px mark is a collision, and the same number produced both.
+ *
+ * The eye does not read a gap in pixels. It reads it against the MASS the gap
+ * separates, which is the rule {@link chromeToCopyGap} already states for a pictogram
+ * over its caption — a brand mark over a title is the same relationship, and there was
+ * no reason for it to have its own arithmetic. So:
+ *
+ *   • half the mark's own height, so the air grows with the mark; and
+ *   • never tighter than the header's own gap, so a small mark sits in the SAME
+ *     rhythm as the type it leads — "it should be the same distance as the space
+ *     between text", which is the composition reading as one stack rather than as a
+ *     logo with a slide underneath it.
+ *
+ * On the reference scale that is 25px under a 48px mark (the title→headline gap, to
+ * the pixel) and 46px under a 92px one. It is also strictly LESS than the old 51px for
+ * any mark up to ~102px tall, which is the other half of the complaint: the band the
+ * mark reserves is what pushes the composition down, and a composition pushed down is
+ * a composition whose points shrink to fit what is left.
+ *
+ * One rule for both placements. A dragged mark is still the tightest thing on the
+ * slide relative to its size — the user's own hand placed it — but "tight" now means
+ * proportional rather than 20px under anything.
+ */
+export function markAir(markH: number, tiers: TierScale = TIERS, gaps: TierGaps = tierGaps(tiers)): number {
+  return Math.max(gaps.header, chromeToCopyGap(markH, tiers.title.px));
 }
 
 // Line length ────────────────────────────────────────────────────────────────

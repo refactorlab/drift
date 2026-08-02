@@ -37,7 +37,14 @@ export default defineConfig({
       // so CRXJS won't discover it on its own. List it as an explicit HTML input
       // so it's built and emitted at its source path (which chrome.runtime.getURL
       // resolves, the same way side_panel uses 'src/sidepanel/index.html').
-      input: { permission: 'src/permission/index.html' },
+      //
+      // The course player (src/course/index.html) is here for the same reason: it's
+      // opened at runtime via chrome.tabs.create when the author presses "Start quiz
+      // with the videos", and reads the course from the same-origin IndexedDB.
+      input: {
+        permission: 'src/permission/index.html',
+        course: 'src/course/index.html',
+      },
     },
   },
 });

@@ -3920,6 +3920,13 @@ html[data-theme='dark'] .pg .pg-seg::before {
   font-style: normal;
   color: var(--drift-fg-muted);
 }
+/* A tier that has hit the ceiling of the tier above it. Quiet — it is an
+   explanation of why the slider stopped moving, not a warning. */
+.pv-held {
+  font-style: normal;
+  font-weight: 500;
+  color: var(--drift-fg-muted);
+}
 /* A note that belongs to the field above it, so it sits tight under the input
    rather than floating in the group's own rhythm. */
 .pv-hint {
@@ -6325,3 +6332,669 @@ html[data-theme='dark'] .pg .pg-seg::before {
     transform: none;
   }
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   TRAINING COURSE (the quiz studio)
+
+   Named `cq-*` (course quiz) so nothing here can collide with the `qz-*` classes
+   the RUNTIME generates — the runtime's stylesheet is scoped to `.qz-root` and is
+   injected into the same document as this panel, so two families of names is not
+   fussiness, it is the thing that keeps a preview from restyling its own editor.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.pg .cq-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+.pg .cq-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 700;
+  font-size: 15px;
+}
+.pg .cq-savestate {
+  font-size: 11.5px;
+  color: var(--drift-fg-muted);
+  white-space: nowrap;
+}
+.pg .cq-savestate.dirty { color: var(--drift-accent); font-weight: 600; }
+
+/* ── the unit list: one row per pair ───────────────────────────────────────── */
+.pg .cq-units {
+  list-style: none;
+  margin: var(--space-2) 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pg .cq-unit {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  background: var(--studio-surface-1);
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+  overflow: hidden;
+  transition: border-color var(--dur-1) var(--ease-out), background var(--dur-1) var(--ease-out);
+}
+.pg .cq-unit:hover { border-color: var(--studio-border); background: var(--studio-surface-2); }
+/* An incomplete pair is marked on the ROW, not just in a panel below: the whole
+   point of this layout is that a missing half is visible while scanning. */
+.pg .cq-unit.incomplete { border-left: 3px solid var(--drift-danger, #e5534b); }
+.pg .cq-unit-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: none;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+.pg .cq-unit-n {
+  flex: none;
+  width: 20px;
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--drift-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.pg .cq-unit-poster {
+  flex: none;
+  width: 56px;
+  height: 32px;
+  border-radius: var(--r-1);
+  object-fit: cover;
+  background: var(--studio-surface-0);
+}
+.pg .cq-unit-poster.empty {
+  display: grid;
+  place-items: center;
+  color: var(--drift-fg-muted);
+}
+.pg .cq-unit-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.pg .cq-unit-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pg .cq-unit-meta { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.pg .cq-unit-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding-right: 4px;
+}
+
+/* ── chips ────────────────────────────────────────────────────────────────── */
+.pg .cq-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--studio-accent-tint);
+  color: var(--studio-accent);
+  white-space: nowrap;
+}
+.pg .cq-chip.subtle { background: color-mix(in srgb, var(--drift-fg) 7%, transparent); color: var(--drift-fg-muted); }
+.pg .cq-chip.ok { background: color-mix(in srgb, #2ea043 18%, transparent); color: #2ea043; }
+.pg .cq-chip.warn { background: color-mix(in srgb, #d29922 20%, transparent); color: #d29922; }
+.pg .cq-chip.err { background: color-mix(in srgb, #e5534b 18%, transparent); color: #e5534b; }
+
+.pg .cq-flag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; }
+.pg .cq-flag.ok { color: #2ea043; }
+.pg .cq-flag.err { color: #e5534b; }
+
+.pg .cq-addrow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: var(--space-2); }
+.pg .cq-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  padding: 22px 16px;
+  color: var(--drift-fg-muted);
+  border: 1px dashed var(--studio-border);
+  border-radius: var(--r-3);
+  font-size: 12.5px;
+}
+.pg .cq-empty p { margin: 0; max-width: 42ch; }
+
+/* ── welcome screen (the cover editor) ────────────────────────────────────────
+   The fields are one column, not the two-up `cq-grid2` the Design step uses: these
+   are SENTENCES, and a sentence in a half-width box wraps three times while you are
+   writing it. The cards below borrow the question row's shape so the two lists in
+   this tool read as the same kind of thing. */
+.pg .cq-cover-fields { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
+.pg .cq-cover-subtitle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: var(--space-3) 0 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--drift-fg-muted);
+}
+.pg .cq-cover-cards { list-style: none; margin: var(--space-2) 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.pg .cq-cover-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+  background: var(--studio-surface-1);
+}
+/* The same dot the runtime draws on the card, so the row reads as that card rather
+   than as a generic pair of inputs. */
+.pg .cq-cover-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--studio-accent); flex: none; }
+.pg .cq-cover-cardtext { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+/* SIZED EXPLICITLY. Every other input in this panel inherits 11.5px from the
+   `.pv-field` label that wraps it; these two are inside a list row instead, so with
+   no size of their own they take the UA default — the title measured 16px against
+   11.5 everywhere else, which reads as a different control rather than a field. The
+   pair keeps the hierarchy the rendered card has: title heavier, detail quieter. */
+.pg .cq-cover-cardtitle { font-size: 12px; font-weight: 600; }
+.pg .cq-cover-carddetail { font-size: 11.5px; }
+.pg .cq-cover-cardactions { display: flex; gap: 0; flex: none; align-self: flex-start; }
+.pg .cq-cover-cardactions .iconbtn[disabled] { opacity: 0.35; cursor: default; }
+
+/* ── question list ────────────────────────────────────────────────────────── */
+.pg .cq-qlist { list-style: none; margin: var(--space-2) 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.pg .cq-qrow {
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+  background: var(--studio-surface-1);
+  overflow: hidden;
+}
+.pg .cq-qrow.editing { border-color: var(--studio-accent); background: var(--studio-surface-2); }
+.pg .cq-qrow.invalid { border-left: 3px solid #e5534b; }
+.pg .cq-qsummary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  cursor: pointer;
+}
+.pg .cq-qsummary:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; }
+.pg .cq-qn { flex: none; font-weight: 700; font-size: 11px; color: var(--drift-fg-muted); width: 24px; font-variant-numeric: tabular-nums; }
+.pg .cq-qtext { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg .cq-qmeta { display: flex; gap: 4px; align-items: center; flex: none; }
+.pg .cq-qactions { display: flex; gap: 0; flex: none; }
+.pg .cq-qedit { padding: 4px 10px 12px; display: flex; flex-direction: column; gap: 9px; border-top: 1px solid var(--studio-hairline); }
+.pg .cq-qdesign { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pg .cq-qrow-foot { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.pg .cq-spacer { flex: 1; }
+.pg .cq-add { margin-top: 4px; }
+
+/* ── options editor: the mark IS the answer ───────────────────────────────── */
+.pg .cq-options { display: flex; flex-direction: column; gap: 6px; }
+.pg .cq-options-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--drift-fg-muted);
+  flex-wrap: wrap;
+}
+.pg .cq-option { display: flex; align-items: flex-start; gap: 6px; }
+.pg .cq-optmark {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid var(--studio-border);
+  background: transparent;
+  color: var(--drift-fg-muted);
+  font-weight: 700;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all var(--dur-1) var(--ease-out);
+}
+.pg .cq-option.is-correct .cq-optmark {
+  background: #2ea043;
+  border-color: #2ea043;
+  color: #fff;
+}
+.pg .cq-optmark:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 2px; }
+.pg .cq-options-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pg .cq-tf { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* ── JSON view ────────────────────────────────────────────────────────────── */
+.pg .cq-jsonarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  min-height: 240px;
+  white-space: pre;
+  tab-size: 2;
+}
+.pg .cq-json-foot { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+
+/* ── problems ─────────────────────────────────────────────────────────────── */
+.pg .cq-problems { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+.pg .cq-problems li { display: flex; gap: 5px; align-items: flex-start; }
+.pg .cq-problems li.blocker { color: #e5534b; }
+.pg .cq-problems li.warning { color: #d29922; }
+.pg .cq-problem-jump {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.pg .cq-problem-jump:disabled { cursor: default; }
+.pg .cq-problem-jump:not(:disabled):hover { text-decoration: underline; }
+.pg .cq-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: none; }
+
+/* ── modal ────────────────────────────────────────────────────────────────── */
+.pg .cq-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  /* A SOLID scrim, deliberately not a blurred one.
+     `backdrop-filter` on a fixed, full-viewport element makes the compositor re-render a
+     viewport-sized blur every time ANYTHING inside the modal paints — so typing one
+     character in a question paid for a full-screen GPU pass. Behind a 62% black scrim the
+     blur is very nearly invisible anyway, so it was costing a frame and buying nothing.
+     A touch more opacity buys back the depth. */
+  background: color-mix(in srgb, #000 62%, transparent);
+  display: grid;
+  place-items: center;
+  padding: 12px;
+}
+.pg .cq-modal-inner {
+  width: 100%;
+  max-width: 720px;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--studio-surface-0);
+  border: 1px solid var(--studio-border);
+  border-radius: var(--r-4);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.pg .cq-modal-inner.narrow { max-width: 460px; }
+.pg .cq-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--studio-hairline);
+}
+.pg .cq-modal-head h4 { margin: 0; flex: 1; font-size: 13px; }
+.pg .cq-modal-head .pv-input { flex: 1; }
+.pg .cq-modal-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  /* Scope the reflow. An auto-growing textarea forces a synchronous layout on every
+     keystroke; without containment that layout walks the whole modal (and the studio
+     behind it). `contain` tells the engine the damage stops here. */
+  contain: layout paint;
+}
+.pg .cq-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--studio-hairline);
+}
+
+.pg .cq-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; font-size: 12px; }
+.pg .cq-facts dt { color: var(--drift-fg-muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; }
+.pg .cq-facts dd { margin: 2px 0 0; word-break: break-word; }
+
+/* ── captions / cue picking ───────────────────────────────────────────────── */
+.pg .cq-cues {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+}
+.pg .cq-cue {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--studio-hairline);
+  text-align: left;
+  color: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.pg .cq-cue:disabled { cursor: default; opacity: .65; }
+.pg .cq-cue:not(:disabled):hover { background: var(--studio-accent-tint); }
+.pg .cq-cue-time { flex: none; font-variant-numeric: tabular-nums; color: var(--studio-accent); font-weight: 700; }
+.pg .cq-cue-text { flex: 1; min-width: 0; }
+
+/* ── library / deck picker ────────────────────────────────────────────────── */
+.pg .cq-library, .pg .cq-decks {
+  list-style: none;
+  margin: var(--space-2) 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.pg .cq-library li { display: flex; gap: 4px; align-items: center; }
+.pg .cq-libcard, .pg .cq-deck {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  background: var(--studio-surface-1);
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-2);
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.pg .cq-libcard:hover, .pg .cq-deck:hover { border-color: var(--studio-accent); background: var(--studio-surface-2); }
+.pg .cq-library li.current .cq-libcard { border-color: var(--studio-accent); }
+.pg .cq-libcard img, .pg .cq-deck img { width: 52px; height: 30px; border-radius: var(--r-1); object-fit: cover; flex: none; }
+.pg .cq-libcard span, .pg .cq-deck span { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.pg .cq-libcard strong, .pg .cq-deck strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg .cq-libcard small, .pg .cq-deck small { font-size: 10.5px; color: var(--drift-fg-muted); }
+
+/* ── import mapping ───────────────────────────────────────────────────────── */
+.pg .cq-mapping { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.pg .cq-mapping li { display: flex; align-items: center; gap: 8px; }
+.pg .cq-map-unit { flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg .cq-mapping select { flex: none; max-width: 55%; }
+.pg .cq-details summary { font-size: 11.5px; cursor: pointer; color: var(--drift-fg-muted); }
+
+.pg .cq-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: var(--space-2); }
+.pg .cq-grid2 > .pv-note, .pg .cq-grid2 > button { grid-column: 1 / -1; }
+.pg .cq-note-warn { color: #d29922; }
+
+/* ── preview ──────────────────────────────────────────────────────────────────
+   `cq-` and not `pv-`: the Design Studio ALREADY has a `.pv-preview-stage` (the
+   logo-placement thumbnail) pinned at `width: 280px`, and this block inherited it —
+   the course preview rendered at 280px inside a 1000px panel. Two features sharing a
+   prefix is how that happens, which is exactly why the header above says these are
+   named `cq-*`. Width is also declared explicitly below rather than left to
+   inheritance, so a future collision cannot silently resize it again. */
+.pg .cq-preview { display: flex; flex-direction: column; gap: 8px; }
+.pg .cq-preview-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pg .cq-preview-actions { display: flex; align-items: center; gap: 5px; }
+.pg .cq-fullrun { white-space: nowrap; }
+/* The stage scrolls; the PAGE inside it renders at a real pixel width. That is what
+   makes the narrow preview honest — a horizontal scrollbar here means a phone would
+   have one too, which is a finding rather than an artefact of scaling. */
+.pg .cq-preview-stage {
+  width: 100%;
+  overflow: auto;
+  /* Scope the reflow. `contain` tells the engine that nothing inside can affect layout or
+     paint outside, so rebuilding the preview's ~40 nodes cannot dirty the modal around
+     it — which is what made `AutoTextarea`'s height measurement (a forced
+     getComputedStyle + scrollHeight read) expensive on every keystroke. */
+  contain: layout paint;
+  border: 1px solid var(--studio-hairline);
+  border-radius: var(--r-3);
+  background: var(--studio-surface-0);
+  resize: vertical;
+}
+.pg .cq-preview-page { min-height: 100%; display: flex; }
+.pg .cq-preview-host { flex: 1; min-width: 0; display: flex; }
+
+/* ── question editor: toolbar, menus, bulk, undo, images ─────────────────────
+   Everything here is `cq-`-prefixed for the reason the block header gives. */
+.pg .cq-qtoolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: var(--space-2) 0 6px;
+}
+.pg .cq-qcount { font-size: 11.5px; font-weight: 600; color: var(--drift-fg-muted); }
+/* The attention counter is a DESTINATION, so it looks pressable — a statistic styled
+   like a statistic is a statistic nobody clicks. */
+.pg .cq-attention {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #e5534b 40%, transparent);
+  background: color-mix(in srgb, #e5534b 14%, transparent);
+  color: #e5534b;
+  cursor: pointer;
+}
+.pg .cq-attention:hover { background: color-mix(in srgb, #e5534b 24%, transparent); }
+.pg .cq-qsearch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--studio-hairline);
+  border-radius: 999px;
+  background: var(--studio-surface-1);
+  color: var(--drift-fg-muted);
+}
+.pg .cq-qsearch input {
+  border: 0;
+  background: none;
+  color: var(--drift-fg);
+  font: inherit;
+  font-size: 11.5px;
+  width: 9ch;
+  outline: none;
+}
+.pg .cq-qsearch:focus-within { border-color: var(--studio-accent); }
+.pg .cq-qsearch:focus-within input { width: 16ch; }
+
+/* Add ▾ */
+.pg .cq-addmenu { position: relative; }
+.pg .cq-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  min-width: 200px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--studio-surface-0);
+  border: 1px solid var(--studio-border);
+  border-radius: var(--r-2);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.pg .cq-menuitem {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  align-items: flex-start;
+  padding: 7px 9px;
+  background: none;
+  border: 0;
+  border-radius: var(--r-1);
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.pg .cq-menuitem:hover { background: var(--studio-accent-tint); }
+.pg .cq-menuitem strong { font-size: 12.5px; font-weight: 600; }
+.pg .cq-menuitem small { font-size: 10.5px; color: var(--drift-fg-muted); }
+
+.pg .cq-bulkbar,
+.pg .cq-undobar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  margin: 6px 0;
+  border-radius: var(--r-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.pg .cq-bulkbar { background: var(--studio-accent-tint); border: 1px solid color-mix(in srgb, var(--studio-accent) 30%, transparent); }
+/* The undo bar is quiet, not alarming: the delete already happened and was intended
+   nine times out of ten. It just must not be missable. */
+.pg .cq-undobar { background: var(--studio-surface-2); border: 1px solid var(--studio-border); }
+.pg .cq-undobar span, .pg .cq-bulkbar span:first-child { flex: 1; min-width: 8ch; }
+
+.pg .cq-qcheck { flex: none; margin: 0 2px 0 0; accent-color: var(--studio-accent); }
+.pg .cq-qopen {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 4px;
+  background: none;
+  border: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.pg .cq-qopen:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: -2px; border-radius: var(--r-1); }
+
+/* ── the per-question editor ── */
+.pg .cq-qe-panel { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; contain: layout; }
+.pg .cq-qe-foot { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--studio-hairline); }
+.pg .cq-qe-pos { font-size: 11px; color: var(--drift-fg-muted); font-variant-numeric: tabular-nums; }
+.pg .cq-qe-cue { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pg .cq-option-tools { display: flex; align-items: center; gap: 0; flex: none; }
+.pg .cq-inline-warn { display: block; font-size: 10.5px; color: #d29922; margin-top: 3px; }
+
+/* Per-question overrides: every field can be returned to "follow the course". */
+.pg .cq-overrides { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--studio-hairline); }
+.pg .cq-overrides-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--drift-fg-muted); }
+.pg .cq-override { display: flex; align-items: center; gap: 6px; font-size: 11.5px; }
+.pg .cq-override span { flex: 1; min-width: 0; color: var(--drift-fg-muted); }
+.pg .cq-clear {
+  font: inherit;
+  font-size: 10px;
+  background: none;
+  border: 0;
+  color: var(--studio-accent);
+  cursor: pointer;
+  text-decoration: underline;
+  padding: 0;
+}
+
+/* ── image field ── */
+.pg .cq-imagefield { display: flex; flex-direction: column; gap: 5px; }
+.pg .cq-imagefield-label { font-size: 11.5px; color: var(--drift-fg-muted); }
+.pg .cq-imagedrop {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px dashed var(--studio-border);
+  border-radius: var(--r-2);
+  background: var(--studio-surface-1);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-out), background var(--dur-1) var(--ease-out);
+}
+.pg .cq-imagedrop.over,
+.pg .cq-imagedrop:hover { border-color: var(--studio-accent); background: var(--studio-surface-2); }
+.pg .cq-imagedrop.filled { border-style: solid; }
+.pg .cq-imagedrop:focus-visible { outline: 2px solid var(--studio-accent); outline-offset: 2px; }
+.pg .cq-imagedrop-icon { color: var(--drift-fg-muted); flex: none; }
+.pg .cq-imagedrop-text { font-size: 11.5px; color: var(--drift-fg-muted); }
+.pg .cq-imagepreview {
+  width: 56px;
+  height: 34px;
+  object-fit: contain;
+  border-radius: var(--r-1);
+  flex: none;
+  padding: 3px;
+}
+.pg .cq-imagefield-foot { display: flex; align-items: center; gap: 5px; }
+
+/* ── the live preview inside the question editor ─────────────────────────────
+   Above the tabs so it is visible whichever tab you are on: a design control whose
+   effect is off-screen is a control you have to guess at. */
+.pg .cq-qe-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--studio-hairline);
+}
+.pg .cq-qe-previewtoggle {
+  align-self: flex-start;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--drift-fg-muted);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.pg .cq-qe-previewtoggle:hover { color: var(--drift-fg); }
+.pg .cq-preview.compact { gap: 5px; }
+/* NESTED BACKDROP FILTERS ARE THE OTHER HALF OF THE TYPING STALL.
+   The modal blurs what is behind it, and the quiz panel inside the preview blurs what is
+   behind IT — so every DOM change inside the preview forced two full-viewport GPU blur
+   passes. You cannot see through two layers of blur to anything meaningful anyway, so the
+   inner one costs a composite per frame and buys nothing. Off inside a compact preview. */
+/* …and not only in the compact one: a preview sits on a studio surface, so frosting the
+   glass over it adds nothing visible and costs a compositing pass on every redraw. The
+   EXPORTED course keeps its blur — this is a studio-only economy. */
+.pg .cq-preview .qz-panel,
+.pg .cq-preview .qz-root { backdrop-filter: none; -webkit-backdrop-filter: none; }
+.pg .cq-preview.compact .cq-preview-bar { min-height: 0; }
+.pg .cq-preview-caption { font-size: 10.5px; color: var(--drift-fg-muted); }
+.pg .cq-preview.compact .cq-preview-stage { resize: none; }
+
+/* ── auto-growing text fields, in CSS ────────────────────────────────────────
+   `field-sizing: content` makes a textarea grow with its content natively — no measuring,
+   no `scrollHeight` read, no `getComputedStyle`, no forced layout. The JS technique it
+   replaces cost two synchronous layouts per keystroke, which is precisely what made
+   typing in a question feel stepwise.
+
+   Chrome 123+ (this is a Chrome extension, so that is the floor). Where it is missing the
+   field simply keeps its `rows` height and scrolls — a graceful loss of a nicety, not a
+   broken control. */
+.pg .cq-grow {
+  field-sizing: content;
+  min-height: 2.6em;
+  max-height: 11em;
+  resize: vertical;
+}
+.pg .cq-grow.one-line { min-height: 2.2em; max-height: 6em; }
+
+/* The shareable-file button. Full-width and primary-weight but visually below "Start quiz
+   with the videos": running the course is what you do constantly, sharing it is what you do
+   once — so it reads as important without competing. */
+.pg .cq-share { margin-top: var(--space-2); }

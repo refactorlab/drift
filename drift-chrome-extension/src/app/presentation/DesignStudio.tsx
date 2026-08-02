@@ -1933,6 +1933,16 @@ export function DesignStudio({
                   <span>
                     {TIER_LABEL[tier]} · {effTiers[tier].px}px
                     {clampSizing(effSizing[tier]) !== 1 && ` · ${Math.round(clampSizing(effSizing[tier]) * 100)}%`}
+                    {/* THE CLAMP, SAID OUT LOUD. A tier pushed past the one above it stops
+                        changing — correct (a bullet may never outgrow its subhead) and
+                        indistinguishable from a broken slider, because the only thing that
+                        moves it then is the OTHER tier's dial. "Why is the bullet points
+                        increasing in size when I slide their size down" is what that looks
+                        like from the outside. The hierarchy stays; the panel now admits
+                        which control is actually in charge. */}
+                    {effTiers[tier].clampedBy && (
+                      <em className="pv-held"> · held at the {TIER_LABEL[effTiers[tier].clampedBy!].toLowerCase()}</em>
+                    )}
                   </span>
                   <input
                     type="range"
@@ -1947,7 +1957,8 @@ export function DesignStudio({
               ))}
               <p className="pv-note">
                 Each tier is held below the one above it, so the sizes can be tuned freely without the hierarchy ever
-                inverting. Bullets shrink further on their own when a slide carries a lot of them.
+                inverting — a tier that has hit that ceiling says so, and moves again once you raise the one above it.
+                Bullets shrink further on their own when a slide carries a lot of them.
               </p>
 
               {/* TEXT ALIGNMENT, per tier. Alignment used to belong to the layout —
