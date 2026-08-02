@@ -3,6 +3,7 @@ import {
   contentFrame,
   logoBox,
   renderFrame,
+  LOGO_BASE_IMAGE_H,
   LOGO_PAD_X,
   LOGO_PAD_Y,
   SAFE_BOTTOM,
@@ -21,7 +22,7 @@ import {
   type DeckTheme,
   type LogoPosition,
 } from './slideTheme';
-import { TIERS, elementPad, lockupGap } from './slideDesignSystem';
+import { elementPad, markAir } from './slideDesignSystem';
 import type { SlideOverrides } from './presentation';
 import { measuringContext } from '../test/measuringCanvas';
 
@@ -156,23 +157,25 @@ describe('contentFrame — chrome the composition has to clear', () => {
   it('clears a HAND-PLACED mark that has been moved off the edge', () => {
     // The reported case: dragged down from the top. The composition starts BELOW it.
     const box = mark(SAFE_TOP + 60);
-    const dragged = contentFrame([{ ...box, push: true, gap: lockupGap(TIERS.title.px) }]);
+    const dragged = contentFrame([{ ...box, push: true, gap: markAir(72) }]);
     expect(dragged.y).toBeGreaterThanOrEqual(box.y + box.h);
     // …and moving it further down pushes the composition further down with it.
-    const lower = contentFrame([{ ...mark(SAFE_TOP + 120), push: true, gap: lockupGap(TIERS.title.px) }]);
+    const lower = contentFrame([{ ...mark(SAFE_TOP + 120), push: true, gap: markAir(72) }]);
     expect(lower.y).toBeGreaterThan(dragged.y);
   });
 
   // "It no longer forces the logo behind the text but the gap it forces to remain is
   // too large." §1's element pad (51px here) is the minimum between NON-GROUPED
-  // elements; a mark being dragged against the title is a LOCKUP, and the only gap the
-  // system is entitled to insist on there is the optical floor.
-  it('holds a hand-placed mark at the LOCKUP gap, not §1s element pad', () => {
+  // elements; a mark standing over the title is the top of ONE stack, so it takes the
+  // air its own mass asks for — see markAir.
+  it('holds a mark at markAir, not §1s element pad', () => {
     const box = mark(SAFE_TOP + 60);
-    const frame = contentFrame([{ ...box, push: true, gap: lockupGap(TIERS.title.px) }]);
-    expect(frame.y - (box.y + box.h)).toBeCloseTo(lockupGap(TIERS.title.px), 0);
-    // Which is less than half of what an ungrouped mark insists on.
-    expect(lockupGap(TIERS.title.px)).toBeLessThan(elementPad(STAGE_WIDTH) / 2);
+    const gap = markAir(box.h);
+    const frame = contentFrame([{ ...box, push: true, gap }]);
+    expect(frame.y - (box.y + box.h)).toBeCloseTo(gap, 0);
+    // Which for a mark at the default size is well under what an ungrouped element
+    // insists on — the band it reserves is what pushes the composition down.
+    expect(markAir(LOGO_BASE_IMAGE_H)).toBeLessThan(elementPad(STAGE_WIDTH) / 2);
   });
 
   it('moves the type CONTINUOUSLY as the mark is dragged off the edge', () => {
@@ -180,7 +183,7 @@ describe('contentFrame — chrome the composition has to clear', () => {
     // flush and the lockup gap one pixel later, so the composition would JUMP by the
     // difference the instant the drag started. A drag has to be continuous or the
     // gesture is unusable.
-    const gap = lockupGap(TIERS.title.px);
+    const gap = markAir(72);
     const at = (y: number) => contentFrame([{ ...mark(y), push: true, gap }]).y;
     const flush = at(SAFE_TOP);
     for (const step of [1, 2, 4, 8]) {
@@ -197,13 +200,13 @@ describe('contentFrame — chrome the composition has to clear', () => {
   });
 
   it('keeps half the frame for the composition, whatever the mark does', () => {
-    const frame = contentFrame([{ ...mark(SAFE_TOP + 200, 200), push: true, gap: lockupGap(TIERS.title.px) }]);
+    const frame = contentFrame([{ ...mark(SAFE_TOP + 200, 200), push: true, gap: markAir(72) }]);
     expect(frame.h).toBeGreaterThanOrEqual((SAFE_BOTTOM - SAFE_TOP) / 2 - 1);
   });
 
   it('pushes UP from the bottom half rather than down off the frame', () => {
     const box = mark(SAFE_BOTTOM - 160);
-    const frame = contentFrame([{ ...box, push: true, gap: lockupGap(TIERS.title.px) }]);
+    const frame = contentFrame([{ ...box, push: true, gap: markAir(72) }]);
     expect(frame.y).toBeCloseTo(SAFE_TOP);
     expect(frame.y + frame.h).toBeLessThanOrEqual(box.y);
   });
@@ -239,6 +242,100 @@ describe('contentFrame — chrome the composition has to clear', () => {
       return Math.min(...draws.filter((d) => d.text.startsWith('Zephyr')).map((d) => d.y));
     };
     expect(titleTop({ x: 0.5, y: 0.3 })).toBeGreaterThan(titleTop({ x: 0.5, y: 0.12 }) + 40);
+  });
+});
+
+// ── AS ABOVE, SO BELOW: the air under the mark is read off the MARK ──────────
+//
+// The report: "the logo placement is still forcing certain layouts into an awkward
+// position — either it's too close or too far from the text elements", and, of a mark
+// scaled to 192%, "the flamingo is too close to the text below it; it should be the
+// same distance as the space between text instead".
+//
+// Both at once, because the gap was a CONSTANT and there were two of them: a named
+// anchor cleared §1's element pad (51px — a hole under a small mark) and a dragged one
+// cleared the optical floor (20px — a collision under a big one), and neither moved
+// when the mark was scaled. Measured end to end here, through renderFrame, because the
+// number that matters is the one between the mark's bottom edge and the title's cap
+// height — not the one in the arithmetic.
+
+describe('the air under the brand mark', () => {
+  const slide = {
+    index: 0,
+    sectionIndex: 0,
+    title: 'Welcome to Flamingo Plus',
+    headline: 'When Flamingo Plus was created, our goal was simple.',
+    bullets: ['One point'],
+    iconKeywords: [],
+    layout: 'bullet-list',
+    headingPath: ['S'],
+    sourceText: '## S\n',
+    fromBrain: true,
+    overrides: {},
+    start: 0,
+    end: 10,
+    duration: 10,
+    segmentIndices: [0],
+    narrated: true,
+  } as unknown as TimedSlide;
+
+  /** The visible gap between the mark's bottom edge and the title's cap height, and
+   *  the header's own title→headline gap for comparison. */
+  function airs(scale: number, position: LogoPosition = 'top-left') {
+    const { ctx, draws, images } = measuringContext();
+    renderFrame(ctx, [slide], 60, {
+      theme: { ...DEFAULT_THEME, logoPosition: position, logoScale: scale, logoCustom: { x: 0.2, y: 0.1 } },
+      icons: new Map(),
+      logo: { width: 200, height: 200 } as unknown as HTMLImageElement,
+    });
+    const logo = images[0];
+    const title = draws.find((d) => d.text.startsWith('Welcome'))!;
+    const headline = draws.find((d) => d.text.startsWith('When'))!;
+    const ascent = 0.75;
+    return {
+      underMark: title.y - title.px * ascent - (logo.y + logo.h),
+      betweenText: headline.y - headline.px * ascent - (title.y + title.px * (1 - ascent)),
+    };
+  }
+
+  it('holds a default-size mark in the header s own rhythm', () => {
+    // "It should be the same distance as the space between text" — literally: the air
+    // under the mark IS the air between the title and its headline.
+    const { underMark, betweenText } = airs(1);
+    expect(underMark).toBeCloseTo(betweenText, 0);
+  });
+
+  it('grows the air with the mark, and never shrinks it', () => {
+    const scales = [0.5, 1, 1.5, 2, 2.5, 3];
+    const air = scales.map((s) => airs(s).underMark);
+    for (let i = 1; i < air.length; i++) {
+      expect(air[i], `a ${scales[i]}× mark got LESS air than a ${scales[i - 1]}× one (${air.join(' ')})`)
+        .toBeGreaterThanOrEqual(air[i - 1] - 0.5);
+    }
+    // …and it genuinely scales rather than creeping: double the mark, more than double
+    // the air it used to be given at that size.
+    expect(air[3]).toBeGreaterThan(air[1] * 1.5);
+  });
+
+  it('gives a mark the same air wherever it was placed from', () => {
+    // A dragged mark used to clear 20px and an anchored one 51px, so the composition
+    // moved when the user changed their mind about HOW to place a mark they had not
+    // resized. The air is a property of the mark, not of the gesture.
+    expect(airs(2, 'custom').underMark).toBeCloseTo(airs(2, 'top-left').underMark, 0);
+  });
+
+  it('leaves the composition more room than the flat element pad did', () => {
+    // The other half of "it starts pushing the text down to illegible sizes": the band
+    // the mark reserves is the band the points are fitted into.
+    const { ctx, draws } = measuringContext();
+    renderFrame(ctx, [slide], 60, {
+      theme: { ...DEFAULT_THEME, logoPosition: 'top-left', logoScale: 1 },
+      icons: new Map(),
+      logo: { width: 200, height: 200 } as unknown as HTMLImageElement,
+    });
+    const titleCap = draws.find((d) => d.text.startsWith('Welcome'))!;
+    // 48px mark flush at the frame + the OLD 51px pad put the cap at 201.4.
+    expect(titleCap.y - titleCap.px * 0.75).toBeLessThan(200);
   });
 });
 

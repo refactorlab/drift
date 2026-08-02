@@ -139,3 +139,89 @@ export async function saveTextFile(opts: SaveFileOptions): Promise<SaveOutcome> 
   await saveViaDownloads(opts);
   return { method: 'downloads' };
 }
+
+// ── streamed writes ──────────────────────────────────────────────────────────
+
+/** Where a producer writes its chunks. Deliberately minimal so the caller cannot depend on
+ *  which of the two mechanisms below is underneath. */
+export interface StreamSink {
+  write(chunk: Uint8Array): Promise<void>;
+}
+
+export interface SaveStreamOptions {
+  suggestedName: string;
+  mime: string;
+  description?: string;
+  extensions?: string[];
+  /** Called with a sink to write into. Runs AFTER the picker, so a cancel costs nothing. */
+  produce: (sink: StreamSink) => Promise<void>;
+  /** Ceiling for the no-picker fallback, where the whole file must be buffered. Past it the
+   *  save is refused with an explanation rather than crashing the tab. */
+  fallbackMaxBytes?: number;
+}
+
+/** 512 MB. Generous for a buffered write, and well short of what a tab will tolerate. */
+const FALLBACK_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Write a file by streaming, so its size is bounded by the disk rather than by RAM.
+ *
+ * WHY THIS EXISTS ALONGSIDE `saveTextFile`: that one takes the finished bytes. A course
+ * package is a zip of video files and can be gigabytes — assembling it in memory first
+ * would mean holding the entire thing (plus the source Blobs) at once, which a tab will not
+ * survive. `createWritable()` gives a handle straight to the file on disk, so memory stays
+ * flat regardless of size.
+ *
+ * The picker is called FIRST, with nothing awaited before it, for the reason the header of
+ * this file states in capitals: it must run inside the user gesture. A cancel then costs
+ * nothing, because no bytes have been produced yet.
+ */
+export async function saveStreamedFile(opts: SaveStreamOptions): Promise<SaveOutcome> {
+  const exts = opts.extensions ?? (extensionOf(opts.suggestedName) ? [extensionOf(opts.suggestedName)] : []);
+
+  if (hasFileSystemAccess()) {
+    let handle: FileSystemFileHandle;
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: opts.suggestedName,
+        startIn: 'downloads',
+        types: exts.length ? [{ description: opts.description ?? 'File', accept: { [opts.mime]: exts } }] : undefined,
+      });
+    } catch (err) {
+      if (isAbortError(err)) return { method: 'file-system-access', cancelled: true };
+      throw err;
+    }
+
+    const writable = await handle.createWritable();
+    try {
+      // `await` on every write is what applies backpressure: without it the producer runs
+      // ahead of the disk and the queued chunks become the memory problem this avoids.
+      // `BufferSource` is a valid chunk; the DOM typing for FileSystemWriteChunkType is
+      // narrower than the spec, so the cast is at the boundary rather than in the producer.
+      await opts.produce({ write: (chunk) => writable.write(chunk as unknown as FileSystemWriteChunkType) });
+      await writable.close();
+      return { method: 'file-system-access' };
+    } catch (err) {
+      await writable.abort?.().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  // No picker (an older engine, or a context without it): buffer, with a ceiling and an
+  // honest error rather than an out-of-memory crash.
+  const limit = opts.fallbackMaxBytes ?? FALLBACK_MAX_BYTES;
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  await opts.produce({
+    write: async (chunk) => {
+      total += chunk.byteLength;
+      if (total > limit) {
+        throw new Error(
+          `This file is larger than ${Math.round(limit / 1024 / 1024)} MB and this browser cannot stream it to disk. Use a Chromium-based browser, or link the videos by URL instead of bundling them.`,
+        );
+      }
+      parts.push(chunk);
+    },
+  });
+  return saveTextFile({ suggestedName: opts.suggestedName, data: new Blob(parts as BlobPart[], { type: opts.mime }), mime: opts.mime, description: opts.description, extensions: exts });
+}

@@ -643,6 +643,54 @@ export async function duplicateDeck(id: string, title: string): Promise<DeckInde
  *  any staged draft so the studio can reopen exactly where you left off — with
  *  those edits still marked unsaved. Returns null if the payload or audio is
  *  missing (a partially-purged / corrupt row). */
+/**
+ * Write a deck that arrived from ELSEWHERE — a shared `.quiz` course package.
+ *
+ * WHY THIS IS NOT `createDeck` + `saveDeckAudio`. Those two model the studio's own flow: a
+ * deck is created from a build in progress and then given its audio. Here the whole payload
+ * already exists, verbatim, and the only thing that must change is its id — so the honest
+ * operation is "put this deck in the library under this id", once, atomically.
+ *
+ * Going through the studio path instead would mean reconstructing a `PresentationBuild`
+ * from a payload just to have it flattened straight back, and would leave `source` and
+ * `sections` describing something that never happened on this machine.
+ *
+ * The caller supplies the id (it has minted one and remapped the course to match), so this
+ * function does not invent one — an id it chose would have to be plumbed back out, and the
+ * remap has already happened by then.
+ */
+export async function importDeck(input: {
+  id: string;
+  payload: DeckPayload;
+  audio: Blob | null;
+  thumbnail?: string;
+}): Promise<DeckIndexEntry[]> {
+  const now = Date.now();
+  // The payload's own id is overwritten: it is the SENDER's key, and everything local keys
+  // off the one we were handed.
+  const payload: DeckPayload = { ...input.payload, id: input.id };
+  await idbPut(PAYLOAD_STORE, payload);
+  if (input.audio) await idbPut(AUDIO_STORE, input.audio, input.id);
+  if (input.thumbnail) await idbPut(THUMB_STORE, input.thumbnail, input.id);
+  // No PCM: the per-section audio is only there to re-voice a deck you are editing, it is
+  // tens of megabytes, and an imported deck is a thing you play rather than re-voice. The
+  // index entry says `hasPcm: false`, so the narration editor offers a rebuild instead of
+  // silently failing.
+
+  const entry = indexEntryFromPayload(payload, {
+    // The carried deck keeps the title it had, derived the same way the studio derives it.
+    title: defaultDeckTitle(payload.source, payload.slides),
+    createdAt: now,
+    updatedAt: now,
+    thumbnail: input.thumbnail,
+    hasPcm: false,
+  });
+  const { kept, evicted } = capIndex(upsertIndexEntry(await getIndex(), entry));
+  await setIndex(kept);
+  for (const id of evicted) await purgeDeckData(id);
+  return kept;
+}
+
 export async function openDeck(id: string): Promise<OpenedDeck | null> {
   const payload = await idbGet<DeckPayload>(PAYLOAD_STORE, id);
   const audio = await idbGet<Blob>(AUDIO_STORE, id);

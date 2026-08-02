@@ -22,5 +22,5 @@
 
     "types": ["chrome", "vite/client"]
   },
-  "include": ["src", "manifest.config.ts", "vite.config.ts", "scripts"]
+  "include": ["src", "manifest.config.ts", "vite.config.ts", "scripts", "e2e"]
 }

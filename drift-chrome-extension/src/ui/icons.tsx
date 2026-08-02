@@ -321,6 +321,21 @@ export const IconSlotIcon = (p: IconProps) => (
   </Icon>
 );
 
+/**
+ * The TRAINING COURSE glyph: a play triangle with a checklist beside it.
+ *
+ * Deliberately not a bare question mark or a lone tick. The tool's unit is a
+ * video PAIRED with its questions, and the icon has to say "both halves" at
+ * 15px — a `?` would read as help, a `✓` as a completed task, and either would
+ * make the tab look like something it isn't.
+ */
+export const QuizIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 6.4v11.2a1 1 0 0 0 1.5.87l9-5.6a1 1 0 0 0 0-1.74l-9-5.6A1 1 0 0 0 3 6.4Z" fill="currentColor" stroke="none" />
+    <path d="M16.5 8.5h5M16.5 12h5M16.5 15.5h5" />
+  </Icon>
+);
+
 /* ── Chevrons ──────────────────────────────────────────────────────────────── */
 
 export const ChevronDownIcon = (p: IconProps) => (

@@ -48,9 +48,12 @@ import {
   leftAxis,
   lineWidthFor,
   margin,
+  markAir,
   overflow,
   paragraphGap,
+  promotedBody,
   ruleAir,
+  spacingBody,
   tierGaps,
   pullWordDown,
   rowsOf,
@@ -252,6 +255,25 @@ describe('§2a the LOCKED tier scale', () => {
     }
   });
 
+  // ── The clamp REPORTS itself ─────────────────────────────────────────────
+  //
+  // The hierarchy is right and stays. What was missing is that it is invisible: a
+  // bullets dial pushed past its subhead stops changing the size, and then moving the
+  // SUBHEAD moves the bullets — which from the outside is "why is the bullet points
+  // increasing in size when I slide their size down". The editor can now name the
+  // control that is actually in charge; the renderer ignores this field entirely.
+  it('names the tier that is capping another', () => {
+    const pinned = tierScale({ body: SIZING_MAX });
+    expect(pinned.body.px).toBe(pinned.subhead.px);
+    expect(pinned.body.clampedBy).toBe('subhead');
+    // A tier rendering at the size it asked for says nothing.
+    expect(pinned.subhead.clampedBy).toBeUndefined();
+    expect(tierScale().body.clampedBy).toBeUndefined();
+    expect(tierScale({ body: SIZING_MIN }).body.clampedBy).toBeUndefined();
+    // The title has nothing above it, so it can never be clamped.
+    expect(tierScale({ title: SIZING_MAX }).title.clampedBy).toBeUndefined();
+  });
+
   it('clamps a multiplier to the exposed range and ignores nonsense', () => {
     expect(clampSizing(undefined)).toBe(1);
     expect(clampSizing(Number.NaN)).toBe(1);
@@ -289,6 +311,42 @@ describe('§2a the LOCKED tier scale', () => {
     for (let i = 1; i < ramp.length; i++) expect(ramp[i]).toBeLessThan(ramp[i - 1]);
     // A ramp asked for less than the floor is still a usable one-entry ramp.
     expect(bodyRamp(4)).toEqual([TIER_MIN_PX.body]);
+  });
+
+  // ── The dials MOVE the type, and only the type ────────────────────────────
+  //
+  // Two rules exist because a size dial was doing something other than resizing. Both
+  // are identities at the locked scale, which is what let them ship against decks that
+  // are already saved — so that is the first thing each one is asked.
+
+  it('promotes the POINTS to another tier s ratio rather than reading its size', () => {
+    // spotlight sets its points at display weight and stat-trio one notch above body
+    // copy; both used to read the other tier's px, so the Bullets dial moved nothing
+    // on either layout. Promoting from the points' own tier is the same number at the
+    // locked scale…
+    expect(promotedBody('title')).toBe(TIERS.title.px);
+    expect(promotedBody('subhead')).toBe(TIERS.subhead.px);
+    expect(promotedBody('body')).toBe(TIERS.body.px);
+    // …and moves with the dial everywhere else, which is the whole point.
+    const down = tierScale({ body: 0.7 });
+    const up = tierScale({ body: 1.3, subhead: 1.3 });
+    expect(promotedBody('title', down)).toBeLessThan(promotedBody('title'));
+    expect(promotedBody('title', up)).toBeGreaterThan(promotedBody('title'));
+    // Never below the legibility floor, however far down the dial goes.
+    expect(promotedBody('title', tierScale({ scale: 0.7, body: 0.7 }))).toBeGreaterThanOrEqual(TIER_MIN_PX.body);
+  });
+
+  it('measures the layout s rhythm in the DECK s scale, not one tier s trim', () => {
+    // The content gap is what the points' band starts below, and every layout fits its
+    // points to that band — so a gap that read the Bullets trim let the dial resize the
+    // box it was being fitted into, and a dense slide got BIGGER points as the dial went
+    // down. The rhythm follows the global size and ignores the per-tier trim.
+    expect(spacingBody()).toBe(TIERS.body.px);
+    expect(spacingBody({ body: 0.7 })).toBe(TIERS.body.px);
+    expect(spacingBody({ body: 1.3 })).toBe(TIERS.body.px);
+    expect(spacingBody({ scale: 1.2 })).toBeGreaterThan(spacingBody());
+    // And the gap it produces is unchanged for a deck that has touched nothing.
+    expect(tierGaps(tierScale({ body: 0.7 }), spacingBody({ body: 0.7 })).content).toBe(tierGaps().content);
   });
 });
 
@@ -346,6 +404,34 @@ describe('§3 spatial rules & vertical spacing', () => {
     // there to space.
     expect(chromeToCopyGap(72, 16, CARD_PAD)).toBe(CARD_PAD);
     expect(chromeToCopyGap(24, 16, CARD_PAD)).toBe(12);
+  });
+
+  // ── The BRAND MARK takes the same rule as any other chrome ────────────────
+  //
+  // It did not, and it had two rules of its own: §1's element pad on a named anchor
+  // and the optical floor on a dragged one — constants, so the same mark was held a
+  // hole away in the corner and glued to the title after a nudge, and neither number
+  // responded to the mark being scaled to 192%.
+  it('holds a default-size mark in the header s own rhythm', () => {
+    const g = tierGaps();
+    // "The same distance as the space between text": the air under a 48px mark IS the
+    // title→headline gap, so the mark reads as the top of one stack.
+    expect(markAir(48)).toBe(g.header);
+  });
+
+  it('grows the air with the mark and never shrinks it', () => {
+    const heights = [16, 24, 48, 72, 96, 144, 200];
+    const air = heights.map((h) => markAir(h));
+    for (let i = 1; i < air.length; i++) expect(air[i]).toBeGreaterThanOrEqual(air[i - 1]);
+    // Past the floor it is genuinely proportional — half the mark, the same share
+    // chromeToCopyGap gives a pictogram over its caption.
+    expect(markAir(96)).toBe(48);
+    expect(markAir(144)).toBe(72);
+  });
+
+  it('never lets a small mark sit tighter than the type it leads', () => {
+    // The floor is what stops a 16px mark from being read as another line of the block.
+    expect(markAir(16)).toBe(tierGaps().header);
   });
 
   it('measures the gap to the CAP HEIGHT, which is where a baseline is not', () => {

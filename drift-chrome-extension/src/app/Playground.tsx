@@ -26,10 +26,12 @@ import {
 import { getSettings, patchSettings } from '../state/settings';
 import { saveTextFile } from '../core/saveFile';
 import { PresentationTool } from './presentation/PresentationTool';
+import { CourseTool } from './course/CourseTool';
 import { Segmented, Tabs, tabPanelId, ProgressBar } from '../ui/controls';
 import {
   VolumeIcon,
   PresentationIcon,
+  QuizIcon,
   FileTextIcon,
   DownloadIcon,
   WarningIcon,
@@ -38,7 +40,7 @@ import {
   ChevronRightIcon,
 } from '../ui/icons';
 
-type Tool = 'tts' | 'presentation';
+type Tool = 'tts' | 'presentation' | 'course';
 type Status = 'idle' | 'model' | 'working' | 'done' | 'error';
 
 const TOOL_TABS = [
@@ -55,6 +57,14 @@ const TOOL_TABS = [
     label: (
       <>
         <PresentationIcon size={15} /> Generate Presentation
+      </>
+    ),
+  },
+  {
+    id: 'course',
+    label: (
+      <>
+        <QuizIcon size={15} /> Training Course
       </>
     ),
   },
@@ -125,6 +135,10 @@ export function Playground({ onBack }: { onBack: () => void }) {
       </header>
 
       <div className="pg">
+        {/* `scrollable`: three labelled tools no longer fit the side panel's width,
+            and a wrapped tab strip reads as two rows of unrelated buttons. The
+            chevrons+fade only appear when an edge actually overflows, so a wide
+            (Open-in-tab) mount is unchanged. */}
         <Tabs
           className="pg-tabs"
           itemClassName="pg-tab"
@@ -133,6 +147,7 @@ export function Playground({ onBack }: { onBack: () => void }) {
           options={TOOL_TABS}
           value={tool}
           onChange={setTool}
+          scrollable
         />
 
         {tool === 'tts' && (
@@ -147,6 +162,11 @@ export function Playground({ onBack }: { onBack: () => void }) {
             aria-labelledby="pg-tool-tab-presentation"
           >
             <PresentationTool />
+          </div>
+        )}
+        {tool === 'course' && (
+          <div id={tabPanelId('pg-tool', 'course')} role="tabpanel" aria-labelledby="pg-tool-tab-course">
+            <CourseTool />
           </div>
         )}
       </div>

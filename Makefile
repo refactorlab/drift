@@ -917,7 +917,7 @@ llm-docker:                             ## curl-test Docker Model Runner (http:/
 
 ### Drift Chrome extension — side-panel app (drift-chrome-extension/)
 
-.PHONY: extension-dev extension-build extension-prod extension-test extension-install extension-kill extension-release extension-share extension-cws-exchange extension-wasm extension-tts extension-doctor
+.PHONY: extension-dev extension-build extension-prod extension-test extension-ci-test extension-ci-test-fast extension-install extension-kill extension-release extension-share extension-cws-exchange extension-wasm extension-tts extension-doctor
 
 extension-dev: ## Run the Chrome extension in dev with HOT-RELOAD (Vite + CRXJS) — stages the scanner wasm first, then load drift-chrome-extension/dist unpacked
 	@printf "$(BLUE)▶$(RESET) Chrome extension dev server (HMR)\n"
@@ -944,6 +944,17 @@ extension-prod: ## Standalone PRODUCTION deploy of the Chrome extension (no dev 
 
 extension-test: ## Run the Chrome extension test suite (vitest)
 	@$(MAKE) --no-print-directory -C drift-chrome-extension test
+
+# The distinction between this and `extension-test` is the whole reason it exists:
+# `extension-test` runs vitest, which is ONE of the six gates in the chrome-ext job. The
+# other five — lockfile agreement, the scanner wasm, the store-profile build (and its
+# tsc --noEmit), the packaged-asset check, and the MV3-clean check — are the ones that
+# actually turn CI red while `npm test` is still green locally.
+extension-ci-test: ## Run EVERY gate the chrome-ext CI job runs (lockfile + wasm + store build + verify:assets + verify:store + full e2e). `--fast` reuses the wasm
+	@./extension-ci-test $(ARGS)
+
+extension-ci-test-fast: ## extension-ci-test, reusing the already-built scanner wasm (~50s instead of a cold wasm build)
+	@./extension-ci-test --fast
 
 extension-install: ## Install the Chrome extension npm deps
 	@$(MAKE) --no-print-directory -C drift-chrome-extension install

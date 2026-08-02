@@ -84,6 +84,10 @@ const UNTESTABLE: Record<string, string> = {
   // means anything inside a real extension host.
   'background/service-worker.ts': 'MV3 service-worker registration against the live chrome host',
   'permission/main.ts': 'permission page bootstrap against the live chrome host',
+  // Reads location.hash and mounts on module load. Everything it decides lives in
+  // tested modules: the loop and the scoring in core/quizRuntime (incl. rollUpScores),
+  // the persistence in state/courseStore, the readiness gate in core/quizCourse.
+  'course/main.ts': 'course-player page bootstrap: reads location.hash and mounts on load',
   // A process shell — argv in, exit code out. Its own header says it: "all logic
   // lives in (and is tested via) ./scan"; what remains is process.exit, which a
   // test cannot call without taking the runner down with it.
@@ -145,8 +149,18 @@ const BACKLOG = [
   'ui/icons.tsx',
 ];
 
-/** Not shipped logic, so not inventoried. */
-const SKIP_DIRS = new Set(['test', 'vendor', 'types', '__fixtures__']);
+/**
+ * Not shipped logic, so not inventoried.
+ *
+ * `__harness` is a real-browser test page: it is built by its own `vite.harness.config.ts`
+ * into a temp directory and driven by Playwright, and is deliberately NOT an input to
+ * `vite.config.ts`, so none of it reaches a user. It exists because jsdom cannot lay out,
+ * composite or move focus — three separate course bugs (a preview pinned to 280px, a typing
+ * stall, and type scaled to the window instead of the panel) were all invisible to a green
+ * suite here and only measurable in a browser. Inventorying it would demand a unit test OF a
+ * test harness.
+ */
+const SKIP_DIRS = new Set(['test', 'vendor', 'types', '__fixtures__', '__harness']);
 
 function isInventoried(rel: string): boolean {
   const base = rel.split(sep).pop()!;

@@ -34,3 +34,8 @@ drift-static-profiler/research/django-check
 .env
 **/.env
 tmp/
+
+# Scratch output from the Playwright MCP server — console logs and screenshots
+# stamped with the moment they were taken. Debugging residue from one local
+# session, never reproducible and never useful to anyone else.
+.playwright-mcp/

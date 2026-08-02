@@ -56,6 +56,7 @@ import {
   RULE_H,
   RULE_W,
   SAFE,
+  TIER_LEADING,
   TIER_MAX_LINES,
   blockBottom,
   bodyRamp,
@@ -69,11 +70,13 @@ import {
   alignAnchor,
   lineWidthFor,
   clampPointGap,
-  lockupGap,
+  markAir,
   pointGap,
+  promotedBody,
   gutter as columnGutter,
   pullWordDown,
   ruleAir,
+  spacingBody,
   tierGaps,
   tierScale,
   type Box,
@@ -1377,16 +1380,20 @@ export const SAFE_W = SAFE_RIGHT - SAFE_LEFT;
 // deliberately placed over the composition, and reserving for it would push the
 // content off the bottom to avoid something the user put there on purpose.
 
-/** No single piece of chrome ANCHORED to an edge may eat more than this share of the
- *  frame's height. A logo at 3× scale would otherwise crush the composition into the
- *  remainder; past the cap it simply overlaps, which is visible and the user's own
- *  doing. */
-const CHROME_BAND_MAX = 0.35;
-
-/** …and a mark the user has PLACED BY HAND may take up to half, because clearing it
- *  is the whole point of having moved it (see the `push` note). Half is the floor the
- *  composition keeps whatever happens: past that there is no slide left to compose. */
-const CHROME_BAND_MAX_PUSH = 0.5;
+/**
+ * No single piece of chrome may eat more than this share of the frame's height. Half
+ * is the floor the composition keeps whatever happens: past that there is no slide
+ * left to compose, and the mark simply overlaps — visible, and the user's own doing.
+ *
+ * ONE cap, not one per placement. It was 0.35 on an edge anchor and 0.5 on a mark the
+ * user had dragged, and the difference had no reader: the same 3× mark reserved 180px
+ * in the corner and 216px one pixel below it, so the composition's top depended on how
+ * the mark had been placed rather than on where it was. Worse, the tighter cap made
+ * the AIR non-monotone in the mark's size — a 96px mark cleared 48px and a 144px mark
+ * only 36, because the cap ate the gap before it ate the mark. A gap that shrinks as
+ * the thing it clears grows is precisely the "awkward" the placement was reported for.
+ */
+const CHROME_BAND_MAX = 0.5;
 
 /** A piece of frame chrome, and whether the composition has to get out of its way. */
 export interface ChromeBox extends Box {
@@ -1415,14 +1422,19 @@ export interface ChromeBox extends Box {
   push?: boolean;
   /**
    * The air to keep between this box and the composition. Defaults to §1's
-   * `elementPad` — the minimum between NON-GROUPED elements, which is what a mark
-   * anchored in a corner is.
+   * `elementPad` — the minimum between two NON-GROUPED elements — which is right for
+   * chrome that has nothing to do with the type (the timecode readout).
    *
-   * A `push` box passes {@link lockupGap} instead, and that is the whole difference
-   * the user feels: 51px of insisted-upon air meant a dragged mark stopped ~30px
-   * short of where it was being dragged, so the composition ran away from the cursor.
-   * A mark someone is placing by hand is being GROUPED with the type, and the only
-   * gap the system is entitled to insist on there is the optical floor.
+   * A BRAND MARK is not that: it stands over the composition as the top of one stack,
+   * so it passes {@link markAir}, which reads the gap off the mark's own height and
+   * floors it at the header's rhythm. Both placements pass the same thing. They used
+   * to pass two constants — the element pad on an anchor, the optical floor on a drag
+   * — which is how one mark ended up 51px from the title in a corner and 20px from it
+   * after being nudged, with neither number responding to the mark being scaled.
+   *
+   * It must not depend on WHERE the box is, only on what it is: a `push` gap that
+   * differed from the flush one would make the composition jump the instant a drag
+   * left the edge (see the one-rule-per-box note in contentFrame).
    */
   gap?: number;
 }
@@ -1436,7 +1448,6 @@ export interface ChromeBox extends Box {
  */
 export function contentFrame(chrome: readonly (ChromeBox | null | undefined)[] = []): Box {
   const cap = SAFE.h * CHROME_BAND_MAX;
-  const pushCap = SAFE.h * CHROME_BAND_MAX_PUSH;
   const midline = SAFE_TOP + SAFE.h / 2;
   let top = 0;
   let bottom = 0;
@@ -1448,16 +1459,16 @@ export function contentFrame(chrome: readonly (ChromeBox | null | undefined)[] =
     //
     // A `push` box is governed by the push rule ALONE — it does not also take the
     // edge rule when it happens to be flush. Letting both apply is a trap the drag
-    // interaction walks straight into: the edge branch reserves §1's element pad and
-    // the push branch reserves the (tighter) lockup gap, `max` picks the larger, and
-    // the moment the mark crosses off the edge the composition JUMPS by the
-    // difference. A mark being dragged has to move the type continuously or the
-    // gesture is unusable.
+    // interaction walks straight into: `max` would pick the larger of the two branches
+    // and the composition would JUMP the moment the mark crossed off the edge. A mark
+    // being dragged has to move the type continuously or the gesture is unusable —
+    // which is also why the gap and the cap are now the same on both branches, and
+    // depend only on the mark, never on how it came to be where it is.
     if (c.push) {
       // Nearer edge by the box's own TOP: a mark in the upper half is something the
       // composition starts below, one in the lower half something it ends above.
-      if (c.y < midline) top = Math.max(top, Math.min(pushCap, c.y + c.h - SAFE_TOP + gap));
-      else bottom = Math.max(bottom, Math.min(pushCap, SAFE_BOTTOM - c.y + gap));
+      if (c.y < midline) top = Math.max(top, Math.min(cap, c.y + c.h - SAFE_TOP + gap));
+      else bottom = Math.max(bottom, Math.min(cap, SAFE_BOTTOM - c.y + gap));
       continue;
     }
 
@@ -2370,12 +2381,31 @@ function planTier(
   // another.
   ctx.font = kit.font(t.role, t.px);
   const w = readableWidth(ctx, box.w);
+  // ── THE MEASURE NARROWS; THE AXIS DOES NOT ────────────────────────────────
+  //
+  // §3's narrowing is about LINE LENGTH, and line length is a property of the
+  // column — not of where the column sits. Leaving the block at `box.x` and
+  // handing `alignAnchor` the narrowed `w` made it both at once: the anchor for a
+  // centred tier is `x + w/2`, so shrinking the type shrank the measure and walked
+  // the axis LEFT with it. Measured on the reference stage, a centred headline
+  // anchored at 640 (the true centre) at ×1.3, 628.9 at ×1.0 and 472.9 at ×0.7 —
+  // 167px off, which reads exactly as the reported "it goes left-justified when I
+  // reduce the size". The accent rule underneath, which is placed off the FULL box,
+  // stayed centred and made the drift look like a bug in the headline alone.
+  //
+  // So the narrowed column is POSITIONED inside the box by the tier's own
+  // alignment: left keeps the frame's axis, right ends on the frame's right edge,
+  // centre is centred — and `alignAnchor(block)` then lands on the box's true
+  // centre/edge at every size. The wrap width is unchanged, so §3 still holds and
+  // nothing about the line breaking moves.
+  const x =
+    align === 'center' ? box.x + (box.w - w) / 2 : align === 'right' ? box.x + box.w - w : box.x;
   const natural = wrapLines(trimmed, w, (str) => ctx.measureText(str).width).length || 1;
   const lines = clamp(natural, 1, maxLines);
   return {
     text: trimmed,
     y: flushBaseline(top, t.px),
-    x: box.x,
+    x,
     w,
     lines,
     px: t.px,
@@ -3857,7 +3887,10 @@ function layoutStatTrio(a: LayoutArgs): void {
     // a number as large as its column allows; content-sized rows (the default, and the
     // right default everywhere else) would hand a one-line row ~25px and print the
     // figure at 12px, which is the layout with its reason for existing removed.
-    drawFittedList(a, idxs, box, bodyRamp(tiers.subhead.px), 2, (text, index, cell, fit) => {
+    // The captions sit one notch ABOVE body copy — a metrics caption is not a bullet —
+    // but they are still the slide's POINTS, so the Bullets dial has to move them. See
+    // promotedBody: same size at the locked scale, live at every other setting.
+    drawFittedList(a, idxs, box, bodyRamp(promotedBody('subhead', tiers)), 2, (text, index, cell, fit) => {
       const stat = extractStat(text);
       const cx = cell.x + cell.w / 2;
       const midY = cell.y + cell.h / 2;
@@ -3913,10 +3946,13 @@ function layoutSpotlight(a: LayoutArgs): void {
   // is the right composition for a slide whose whole content is its header.
   const heroIndices = slide.bullets.map((_, i) => i).filter((i) => (slide.bullets[i] ?? '').trim());
 
-  // The spotlit points are set at the TITLE tier: they are the display element
-  // here, and the tier says how big display type is on this deck.
-  const HERO_PX = tiers.title.px;
-  const HERO_LH = tiers.title.lead;
+  // The spotlit points are set at DISPLAY weight: they are the display element here,
+  // and the deck's hierarchy says how big display type is. Promoted from the points'
+  // own tier rather than read off the title's, so the Bullets dial still moves them —
+  // it used to move nothing at all on this layout (see promotedBody). Identical to
+  // `tiers.title.px` at the locked scale.
+  const HERO_PX = promotedBody('title', tiers);
+  const HERO_LH = Math.round(HERO_PX * TIER_LEADING.title);
   const HERO_MAX_LINES = 3;
   // MEASURED, not counted. Reserving `1 × lead` for a single point and then drawing
   // it with `maxLines: 3` is a block three times the height of its own reservation,
@@ -4002,11 +4038,15 @@ function markerColumn(spec: CustomLayoutSpec, refFont: number): number {
 
 /** The ramp (and the type role) the points are set in, per `emphasis`. Body and
  *  subhead are copy; `display` promotes the points to the TITLE tier, which is what
- *  spotlight and quote do — the deck's scale still owns every number. */
+ *  spotlight and quote do — the deck's scale still owns every number, and every
+ *  emphasis is PROMOTED FROM the points' own tier (see promotedBody) so the Bullets
+ *  dial moves the points whichever weight they are set at. */
 function pointRamp(a: LayoutArgs, spec: CustomLayoutSpec): { ramp: number[]; role: 'body' | 'title' } {
   const { tiers } = a;
-  if (spec.points.emphasis === 'display') return { ramp: bodyRamp(tiers.title.px, tiers.subhead.px), role: 'title' };
-  if (spec.points.emphasis === 'subhead') return { ramp: bodyRamp(tiers.subhead.px), role: 'body' };
+  if (spec.points.emphasis === 'display') {
+    return { ramp: bodyRamp(promotedBody('title', tiers), tiers.subhead.px), role: 'title' };
+  }
+  if (spec.points.emphasis === 'subhead') return { ramp: bodyRamp(promotedBody('subhead', tiers)), role: 'body' };
   return { ramp: bodyRamp(tiers.body.px), role: 'body' };
 }
 
@@ -4437,7 +4477,10 @@ export function renderFrame(
   // layout that did its own would be a layout that could disagree with its
   // neighbours. `style.typeSizing` has already merged the two levels.
   const tiers = tierScale(style.typeSizing);
-  const gaps = tierGaps(tiers);
+  // The composition's spacing is the DECK's, not one tier's: `spacingBody` holds the
+  // content gap to the globally-scaled body size so the Bullets trim cannot resize the
+  // band its own points are then fitted into. See spacingBody for the measurements.
+  const gaps = tierGaps(tiers, spacingBody(style.typeSizing));
   // Air between points: the author's dial, resolved the same way every other design
   // value is (slide override → deck → the default rhythm). `style.typeSizing` has
   // already merged those two levels.
@@ -4540,15 +4583,19 @@ export function renderFrame(
   drawLogo(ctx, style.foreground, kit, placedLogo);
   // A HAND-PLACED mark pushes the composition; a named anchor only does so from an
   // edge. See ChromeBox.push — the distinction is the user's intent, which is exactly
-  // what "I dragged it here" tells us and "it is at top-center" does not. Its gap is
-  // the LOCKUP gap, measured against the title it is being placed against: the mark
-  // and the type are one group, so the system insists on the optical floor and no more.
+  // what "I dragged it here" tells us and "it is at top-center" does not.
+  //
+  // The AIR is one rule for both, and it is read off the mark rather than typed: see
+  // markAir. It used to be two constants — 51px (§1's element pad) on an anchor and
+  // 20px (the optical floor) on a drag — so the same mark was held a hole away in one
+  // corner and glued to the title in the other, and neither number moved when the
+  // mark was scaled to 192%.
   const frame = contentFrame([
     placedLogo
       ? {
           ...placedLogo.box,
           push: logo.position === 'custom',
-          gap: logo.position === 'custom' ? lockupGap(tiers.title.px) : undefined,
+          gap: markAir(placedLogo.box.h, tiers, gaps),
         }
       : null,
     timecode?.box,

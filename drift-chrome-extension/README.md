@@ -71,11 +71,22 @@ Then:
 ## Build, test, package
 
 ```bash
-npm run build      # generate icons → typecheck → vite build → dist/
-npm run test       # vitest (jsdom) — parser unit + real-comment integration tests
-npm run typecheck  # tsc --noEmit (strict)
-npm run zip        # build + zip dist/ → release/drift.zip
+npm run build         # generate icons → typecheck → vite build → dist/
+npm run test          # vitest (jsdom) — parser unit + real-comment integration tests
+npm run typecheck     # tsc --noEmit (strict)
+npm run zip           # build + zip dist/ → release/drift.zip
+
+npm run harness       # real-browser harness (course runtime + slide renderer) → :8901
+npm run test:browser  # playwright specs against that harness — LOCAL ONLY, not in CI
 ```
+
+`npm test` is the gate and runs in CI. `npm run test:browser` is the check you run
+**when you have changed the renderer**: the vitest suites drive the canvas through a
+fake 2D context (a flat 0.52em per character — exact, hermetic, and structurally
+unable to tell you what real font metrics did to the wrap or what was actually
+painted), so the browser specs read pixels back out of a real canvas instead. It needs
+a one-off `npx playwright install chromium`; CI deliberately never downloads one. See
+[`e2e/playwright.config.ts`](e2e/playwright.config.ts) for the full reasoning.
 
 ## Automated publishing (CI/CD)
 
