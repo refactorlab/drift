@@ -93,9 +93,60 @@ export function isDarkTheme(theme: Pick<CourseTheme, 'backdrop'>): boolean {
   return luminance(first) < 0.4;
 }
 
-/** Ink that stays legible ON the brand colour — for a filled button's label. */
+/**
+ * Ink that stays legible ON the brand colour — for a filled button's label.
+ *
+ * MEASURED, not guessed. This used to be `luminance(brand) > 0.45 ? dark : white`, and a
+ * 0.45 threshold is far above the real crossover (~0.18): every mid-tone brand — a
+ * blue-400, a soft coral, anything a dark palette uses as its accent — got WHITE text at
+ * around 2.5:1, well under AA, on the most-clicked control in the product. Comparing the
+ * two candidates cannot be wrong at any threshold, so it does not have one.
+ */
 export function inkOnBrand(brand: string): string {
-  return luminance(brand) > 0.45 ? '#141414' : '#ffffff';
+  return contrastRatio('#141414', brand) >= contrastRatio('#ffffff', brand) ? '#141414' : '#ffffff';
+}
+
+/** `over` at `alpha` composited onto `base`, as a hex. Plain source-over — what the
+ *  browser does when a translucent card sits on the backdrop. */
+export function blend(over: string, alpha: number, base: string): string {
+  const a = parseHex(over);
+  const b = parseHex(base);
+  if (!a || !b) return over;
+  const k = Math.min(1, Math.max(0, alpha));
+  const mix = a.map((c, i) => Math.round(c * k + b[i] * (1 - k)));
+  return `#${mix.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * THE COLOUR A CARD ACTUALLY ENDS UP, which is the only one worth measuring contrast
+ * against.
+ *
+ * `--qz-card` is the surface at 66% (10% on a dark palette) OVER the backdrop, so the
+ * card is never the surface colour. The design check used to compare ink against the raw
+ * surface and therefore reported a ratio nobody could see: on the default theme it read
+ * white, while the card renders as the surface blended into pink. Optimistic by about
+ * half a point there, and much worse for any palette whose backdrop is far from its
+ * surface — which is exactly the case an author needs warning about.
+ *
+ * The alphas are read from the same place the tokens set them, so the check cannot drift
+ * away from the render.
+ */
+export const CARD_ALPHA = { light: 0.66, dark: 0.1 } as const;
+
+/** The alpha each state chip washes its own colour at. Exported for the same reason as
+ *  `CARD_ALPHA`: the contrast check has to measure the wash the browser will paint, and a
+ *  second copy of these numbers is a check that slowly stops being true. */
+export const TINT_ALPHA = { success: 0.14, danger: 0.13, warnLight: 0.16, warnDark: 0.18 } as const;
+
+export function effectiveCard(theme: Pick<CourseTheme, 'backdrop' | 'surface'>): string {
+  const dark = isDarkTheme(theme);
+  return blend(theme.surface, dark ? CARD_ALPHA.dark : CARD_ALPHA.light, backdropBase(theme));
+}
+
+/** The backdrop colour behind a card: the gradient's first stop, which is what the
+ *  panel sits over at the top of every screen. */
+export function backdropBase(theme: Pick<CourseTheme, 'backdrop'>): string {
+  return theme.backdrop.stops[0] ?? '#ffffff';
 }
 
 // ── tokens ───────────────────────────────────────────────────────────────────
@@ -147,17 +198,26 @@ export function themeTokens(theme: CourseTheme): Record<string, string> {
     '--qz-panel': rgba(theme.surface, dark ? 0.14 : 0.72),
     '--qz-line': rgba(theme.ink, dark ? 0.16 : 0.08),
     '--qz-success': theme.success,
-    '--qz-success-tint': rgba(theme.success, 0.14),
+    '--qz-success-tint': rgba(theme.success, TINT_ALPHA.success),
     '--qz-success-ring': rgba(theme.success, 0.6),
     '--qz-success-glow': rgba(theme.success, 0.45),
     '--qz-danger': theme.danger,
-    '--qz-danger-tint': rgba(theme.danger, 0.13),
+    '--qz-danger-tint': rgba(theme.danger, TINT_ALPHA.danger),
     '--qz-danger-ring': rgba(theme.danger, 0.6),
     '--qz-danger-glow': rgba(theme.danger, 0.4),
+    // The third state. Derived when the theme predates the field — a dark palette needs
+    // a LIGHT amber, and the literal it replaced (#B45309 on a 16% #F59E0B wash) was
+    // invisible on one.
+    '--qz-warn': warnColour(theme),
+    '--qz-warn-tint': rgba(warnColour(theme), dark ? TINT_ALPHA.warnDark : TINT_ALPHA.warnLight),
     '--qz-radius': `${theme.radius}px`,
     '--qz-radius-sm': `${theme.radiusSm}px`,
     '--qz-font': theme.fontStack,
-    '--qz-panel-shadow': `0 18px 50px ${rgba(theme.ink, dark ? 0.5 : 0.12)}`,
+    // A shadow is an absence of light, so it is cast in BLACK regardless of the palette.
+    // It used to be `rgba(ink, …)`, which is the same thing on a light theme (ink is
+    // near-black) and a white 50% GLOW on a dark one — a halo around the panel that
+    // nobody would have chosen, and that nothing caught because there were no dark themes.
+    '--qz-panel-shadow': `0 18px 50px rgba(0, 0, 0, ${round(dark ? 0.55 : 0.12)})`,
     '--qz-frame': `${round(FRAME_RATIO * 100)}cqw`,
     '--qz-fs-prompt': clampFont('prompt', scale),
     '--qz-fs-option': clampFont('option', scale),
@@ -171,6 +231,19 @@ export function themeTokens(theme: CourseTheme): Record<string, string> {
     '--qz-bg-image': theme.backgroundImage ? `url("${cssUrl(theme.backgroundImage)}")` : 'none',
     '--qz-bg-scrim': scrimColour(theme),
   };
+}
+
+/**
+ * The amber third state, from the theme or derived.
+ *
+ * Derived rather than constant because "amber" is not one colour: on a light palette it
+ * has to be dark enough to read as text on a pale wash, and on a dark one light enough
+ * to read on a dark wash. One literal cannot be both, which is precisely how the old
+ * hardcoded pair failed.
+ */
+export function warnColour(theme: Pick<CourseTheme, 'warning' | 'backdrop'>): string {
+  if (theme.warning) return theme.warning;
+  return isDarkTheme(theme) ? '#FCD34D' : '#B45309';
 }
 
 /**
@@ -289,6 +362,17 @@ function base(s: string): string {
     `${s} h1, ${s} h2, ${s} h3, ${s} p, ${s} ol, ${s} ul, ${s} fieldset, ${s} legend { margin: 0; padding: 0; border: 0; }`,
     `${s} ol, ${s} ul { list-style: none; }`,
     `${s} button { font: inherit; color: inherit; cursor: pointer; }`,
+    // ── `hidden` HAS TO WIN, and only `!important` makes it. ──────────────────
+    //
+    // The UA sheet's `[hidden] { display: none }` is an attribute selector in the
+    // user-agent origin, and ANY author `display` beats it — so `.qz-btn { display:
+    // inline-flex }` quietly un-hid every control the runtime hides. Found by looking at
+    // a screenshot: the "Next question" button was on screen beside "Check answer" from
+    // the moment a question appeared, and clicking it walked straight past the question
+    // WITHOUT ANSWERING IT. A gate that a stylesheet can open is not a gate, which is why
+    // `advanceQuestion` now also refuses on its own (see quizRuntime) — this rule is the
+    // visual half of that fix, not the whole of it.
+    `${s} [hidden] { display: none !important; }`,
     // The one screen-reader-only utility, spelled out rather than imported: the
     // export cannot depend on the app's CSS.
     `${s} .qz-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }`,
@@ -551,6 +635,10 @@ function resultsScreen(s: string): string {
     `${s} .qz-stat { background: var(--qz-card); border: 1px solid var(--qz-line); border-radius: var(--qz-radius-sm); padding: 14px 20px; min-width: 108px; }`,
     `${s} .qz-stat b { display: block; font-size: calc(var(--qz-fs-option) * 1.3); font-weight: 700; color: var(--qz-brand); }`,
     `${s} .qz-stat small { color: var(--qz-ink-soft); font-size: var(--qz-fs-meta); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }`,
+    // The count behind the percentage. Quieter than the label above it: it is there to
+    // be checked, not read.
+    `${s} .qz-stat-detail { display: block; margin-top: 2px; color: var(--qz-ink-soft); font-size: var(--qz-fs-meta); opacity: .75; font-variant-numeric: tabular-nums; }`,
+    `${s} .qz-warn { color: var(--qz-danger); background: var(--qz-danger-tint); border-radius: 12px; padding: 10px 14px; font-size: var(--qz-fs-meta); font-weight: 600; margin: 0 auto 16px; max-width: 52ch; }`,
     `${s} .qz-section-title { text-align: left; font-size: var(--qz-fs-meta); font-weight: 700; text-transform: uppercase; letter-spacing: .12em; color: var(--qz-brand); margin: 14px 0 10px; }`,
     `${s} .qz-breakdown { text-align: left; display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; }`,
     `${s} .qz-brow { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--qz-card); border: 1px solid var(--qz-line); font-size: var(--qz-fs-meta); }`,
@@ -558,13 +646,14 @@ function resultsScreen(s: string): string {
     `${s} .qz-brow .qt { flex: 1; color: var(--qz-ink-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }`,
     `${s} .qz-chip { flex: none; font-weight: 700; font-size: var(--qz-fs-meta); padding: 4px 10px; border-radius: 999px; }`,
     `${s} .qz-chip.g { background: var(--qz-success-tint); color: var(--qz-success); }`,
-    `${s} .qz-chip.a { background: color-mix(in srgb, #F59E0B 16%, transparent); color: #B45309; }`,
+    `${s} .qz-chip.a { background: var(--qz-warn-tint); color: var(--qz-warn); }`,
     `${s} .qz-chip.r { background: var(--qz-danger-tint); color: var(--qz-danger); }`,
     `${s} .qz-review { text-align: left; display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }`,
     `${s} .qz-rev { border: 1px solid var(--qz-line); border-left: 4px solid var(--qz-brand); background: var(--qz-card); border-radius: 12px; padding: 14px 16px; }`,
     `${s} .qz-rev .q { font-weight: 700; font-size: var(--qz-fs-detail); margin-bottom: 6px; }`,
     `${s} .qz-rev .a { font-size: var(--qz-fs-detail); color: var(--qz-ink-soft); }`,
     `${s} .qz-rev .a b { color: var(--qz-success); }`,
+    `${s} .qz-rev .a.why { margin-top: 4px; font-weight: 600; color: var(--qz-ink); }`,
     `${s} .qz-perfect { text-align: center; color: var(--qz-success); font-weight: 700; background: var(--qz-success-tint); border-radius: 12px; padding: 16px; }`,
     `${s} .qz-attest { display: flex; gap: 10px; align-items: flex-start; text-align: left; background: var(--qz-card); border: 1px solid var(--qz-line); border-radius: var(--qz-radius-sm); padding: 14px 16px; margin-bottom: 16px; font-size: var(--qz-fs-detail); }`,
     `${s} .qz-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 16px; }`,

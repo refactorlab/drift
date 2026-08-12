@@ -14,6 +14,7 @@ import {
   readiness,
   resolveGating,
   resolveLook,
+  sameSubstance,
   t,
   touchCourse,
   unitEyebrow,
@@ -175,6 +176,42 @@ describe('answer shapes across kinds', () => {
     const q = newQuestion('x');
     expect(isCorrectAnswer({ ...q, correct: 1 }, [1])).toBe(true);
     expect(isCorrectAnswer({ ...q, correct: 1 }, [0])).toBe(false);
+  });
+});
+
+describe('same question, rebuilt object', () => {
+  // `sameSubstance` is what decides whether a learner's answer follows a question whose
+  // object was rebuilt with a fresh id — the studio does that on a re-import or a
+  // regenerate, and answer state is keyed by id. Too loose and it credits an answer to a
+  // question the learner never saw; too strict and a correct run reports 0%, which is
+  // how the defect actually presented. So the line is drawn at what a learner could
+  // notice, and each clause is pinned here.
+  const q = { id: 'a', kind: 'single' as const, prompt: 'Which one?', options: ['x', 'y', 'z'], correct: 1 };
+
+  it('ignores identity, and anything a learner cannot see', () => {
+    expect(sameSubstance(q, { ...q, id: 'rebuilt-with-a-new-id' })).toBe(true);
+    expect(sameSubstance(q, { ...q, id: 'b', cue: { start: 10, end: 20 } })).toBe(true);
+    expect(sameSubstance(q, { ...q, id: 'b', explanation: 'added later' })).toBe(true);
+  });
+
+  it('rejects anything that changes what is being asked or what is right', () => {
+    expect(sameSubstance(q, { ...q, prompt: 'Which one, really?' })).toBe(false);
+    expect(sameSubstance(q, { ...q, options: ['x', 'y', 'zz'] })).toBe(false);
+    expect(sameSubstance(q, { ...q, options: ['x', 'y'] })).toBe(false);
+    expect(sameSubstance(q, { ...q, correct: 2 })).toBe(false);
+    // Reordered options: index 1 no longer means the same thing to the learner.
+    expect(sameSubstance(q, { ...q, options: ['y', 'x', 'z'] })).toBe(false);
+  });
+
+  it('compares across kinds without confusing them', () => {
+    const tf = { id: 't', kind: 'true-false' as const, prompt: 'Is it?', correct: true };
+    expect(sameSubstance(tf, { ...tf, id: 'u' })).toBe(true);
+    expect(sameSubstance(tf, { ...tf, correct: false })).toBe(false);
+    expect(sameSubstance(tf, { ...q, prompt: 'Is it?' })).toBe(false);
+
+    const multi = { id: 'm', kind: 'multi' as const, prompt: 'Pick two', options: ['a', 'b', 'c'], correct: [0, 2] };
+    expect(sameSubstance(multi, { ...multi, id: 'n', correct: [2, 0] })).toBe(true); // same set
+    expect(sameSubstance(multi, { ...multi, correct: [0, 1] })).toBe(false);
   });
 });
 

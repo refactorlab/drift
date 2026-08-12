@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PlayedSegments, mountCourse, shuffleSeeded, type CourseEvent, type CourseProgress, type PlaybackAdapter } from './quizRuntime';
+import { buildStylesheet } from './quizStyles';
 import { newCourse, newUnit, type CourseUnit, type QuizCourse, type SingleChoice, type VideoRef } from './quizCourse';
 
 const video: VideoRef = {
@@ -243,6 +244,41 @@ describe('the iteration: video → quiz → video → quiz', () => {
 });
 
 describe('the gate', () => {
+  // ── IT DOES NOT DEPEND ON A STYLESHEET ──────────────────────────────────────
+  //
+  // The Next control is `hidden` until the question closes, and for a while that was the
+  // ONLY thing stopping anybody using it. `.qz-btn { display: inline-flex }` is an author
+  // rule and beats the user agent's `[hidden] { display: none }`, so the button was on
+  // screen from the moment the question appeared — visible in a browser screenshot, and
+  // invisible to every test here, because jsdom reports the `hidden` PROPERTY as true
+  // whatever the CSS says. One click skipped the question: unanswered, unscored, and past
+  // a gate whose entire job is to prevent exactly that.
+  //
+  // Two fixes, and the second is the one that matters: `[hidden]` is now `!important` in
+  // the emitted CSS, and `advanceQuestion` refuses on its own.
+  it('refuses to advance from a question that has not been answered, however the call arrives', () => {
+    mount(makeCourse(1, 2));
+    startAndReachQuiz();
+    expect(promptText()).toContain('Unit 1 question 1');
+
+    // Not `next()` — a direct click on the control as a mouse would deliver it, with no
+    // regard for whether the CSS was hiding it.
+    ($('[data-action="next"]') as HTMLButtonElement).click();
+    expect(promptText()).toContain('Unit 1 question 1');
+    expect(events.filter((e) => e.t === 'quiz.complete')).toHaveLength(0);
+
+    answer(1);
+    next();
+    expect(promptText()).toContain('Unit 1 question 2');
+  });
+
+  it('hides it in a way an author stylesheet cannot override', () => {
+    // The visual half. Asserted as a CSS fact because that is the only place it can be:
+    // jsdom does not apply the UA sheet's `[hidden]` rule at all.
+    const css = buildStylesheet({ theme: makeCourse().theme, screen: 'quiz', optionCount: 3 });
+    expect(css).toMatch(/\[hidden\]\s*\{\s*display:\s*none\s*!important/);
+  });
+
   it('does not advance on a wrong answer', () => {
     mount(makeCourse(2, 2));
     startAndReachQuiz();

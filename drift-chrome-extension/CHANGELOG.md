@@ -24,17 +24,51 @@ Rules the build enforces (`bun run gen:changelog`):
 
 <!-- Add new releases directly below this line, newest at the top. -->
 
-## [Unreleased]
+## [0.2.1] - 2026-08-12
+### A results report you can check, and 25 course themes
+- The results screen now reports what a learner actually got right. The "Correct" tile was counting questions they had finished rather than questions they had answered correctly, so a run that ended by revealing the answers could still read 100%.
+- Every percentage now shows the count behind it — "3 of 5" under "60%" — so the tiles, the question list and the review all say the same thing.
+- Editing a question while somebody is part-way through the preview no longer wipes their answers. If the wording, the options and the right answer are unchanged, their answer stands; if you changed any of those, the report says the quiz was edited instead of quietly scoring a zero.
+- Coming back to a half-finished section keeps the answers you already gave. They used to be discarded, and the section was then scored as though you had only answered the last question.
+- Questions are chipped by what happened to them — answered first time, took a couple of goes, answer shown, not answered correctly, not attempted — with a line explaining each. An unanswered question used to get the same green chip as a correct one.
+- "Questions you found tricky" now includes the ones you never got right, not only the ones you retried.
+- The "Next question" button can no longer be used to skip a question you haven't answered.
+- The record you download carries your correctness score and per-question detail, so your copy and the screen you were looking at agree.
+
+### 25 complete themes for a course
+- A new Theme tab, opened first: pick a whole look — colours, type, corner shape, answer style and how the course moves — instead of assembling one from six colour pickers. 25 of them, grouped from bright to deep to editorial.
+- Two colour-blind-safe themes that don't rely on red/green to tell right from wrong, checked against the two most common kinds of colour vision.
+- Your logo, background picture, text size and reduced-motion setting are never changed by a theme, so you can try them all and switch back.
+- The contrast check now measures the colours the screen actually renders — a card is see-through over the backdrop, so the old check was reading a colour nobody could see — and names what's short of the mark, on every piece of text rather than two of them.
+- Every theme is measured against that standard before it ships, and dark themes are properly dark: buttons keep readable labels, the panel casts a shadow rather than a white halo, and the "2 tries" chip is visible.
+
+## [0.2.0] - 2026-08-03
+### Build a training course: videos your team can't skip past
+- A new "Training Course" tool alongside Text-to-speech and Presentation. Drop in your video sections, give each one its questions, and the course plays them in order — the next section stays locked until every question in the current one is answered correctly.
+- Questions are yours: single-answer, multiple-answer, true/false and image questions, typed in or imported. Nothing is generated, so no model downloads, no waiting, and no invented questions to fact-check.
+- Import a whole question bank in one go from the shapes questions actually arrive in, and get a fix-list for anything that didn't parse instead of a rejected file — a typo on question 61 no longer costs you the other 77.
+- Sections can be an uploaded video, a YouTube or Vimeo link, or a presentation you already made in the Presentation tool. Files Chrome can't play are converted in one click rather than refused.
+- Drop in captions or chapters (.vtt / .srt) — captions ride along with the course, and chapter marks split one long recording into separate sections.
+- Restyle the whole thing: colours with a live contrast check, answer-option styles, question layouts, transitions and motion — previewed as the real runtime, so what you watch is what your learners get.
+- Press "Start quiz with the videos" to open the finished course as a real page in a browser tab, and save it as one shareable .quiz file — videos, questions, design and any presentation section included — that someone else can open straight back into their own studio.
+- Courses are kept in a library the same way decks are, and edits stage into a draft until you save, so opening one to look at it never changes it.
+
+### Size sliders that do what they say
+- Turning the bullet size down now makes bullets smaller on every layout. On dense slides it could previously make them bigger, because shrinking the text shrank the spacing and handed the slide back the room it had just saved.
+- The bullet slider now moves the text on the spotlight and big-number layouts too, where it used to sit there doing nothing.
+- When a size is being held down by the tier above it, the panel says so — "held at the subhead" — instead of looking like a broken slider.
+- A slide's logo now keeps its distance in proportion to its own size, so a small mark no longer floats in a hole and a large one no longer crowds the title.
+
 ### Rebuild only applies what you changed
 - Editing the script and pressing Rebuild no longer throws the deck away. Slides that still match the document keep everything: the layout, the points, the icons you picked, the colours you pinned, the pictures you placed.
 - Only the narration you actually edited is re-recorded. A one-line change costs one line of synthesis instead of re-voicing the whole deck.
 - Brand-new sections are the only ones written from scratch, and moving a section around costs nothing but a re-time.
-- The panel tells you what a rebuild will do **before** you press it — "11 slides kept · 1 re-voiced" — and repeats what it did afterwards.
+- The panel tells you what a rebuild will do before you press it — "11 slides kept · 1 re-voiced" — and repeats what it did afterwards.
 - Three scopes: keep everything (the default), let the writer redo the slides whose text changed, or rebuild the whole deck from scratch. Slides you edited by hand are never overwritten except by the last one.
 - Changing the voice, speed or pacing re-records the deck, so it is never half in one voice and half in another.
 
 ### Build your own slide layout
-- A new **Custom** template in the Layout tab lets you assemble an arrangement from the parts the fourteen templates are made of, instead of picking the closest one and living with the rest.
+- A new "Custom" template in the Layout tab lets you assemble an arrangement from the parts the fourteen templates are made of, instead of picking the closest one and living with the rest.
 - Header: choose which of the title, headline and subhead show, put the block above the points, down either side, or centred, with or without the accent rule and a lead pictogram.
 - Points: stack them, grid them, or run them across; give each one a panel, a card, or nothing; mark them with a dot, a number or an icon, beside the text or above it; set them at body, larger or display size; join them with arrows or a timeline rail; promote each point's number to a big figure.
 - Start from any template — you get its shape as a starting point and edit from there, rather than a blank slide.
