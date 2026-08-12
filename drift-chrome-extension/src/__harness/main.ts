@@ -113,6 +113,42 @@ let handle: CourseHandle | null = null;
   return true;
 };
 
+/**
+ * Re-theme the mounted course, the way the studio's colour pickers do.
+ *
+ * The reason this exists rather than a mount-per-theme: twenty-five themes have to be
+ * checked in a REAL browser, because the numbers that matter are composited ones —
+ * `--qz-card` is a translucent surface over a gradient, and a chip is a colour over a wash
+ * of itself over that card. The unit tests compute what those SHOULD come to; only the
+ * browser can say what they DO come to, and only it resolves `color-mix()`.
+ */
+(window as unknown as Record<string, unknown>).__preset = async (id: string) => {
+  const { applyQuizPreset } = await import('../core/quizThemes');
+  const src = (document.querySelector('video') as HTMLVideoElement)?.src ?? '';
+  const next = course(src);
+  handle?.update({ ...next, theme: applyQuizPreset(next.theme, id) });
+  return true;
+};
+
+/** Every preset id, so the spec iterates the catalogue rather than a copy of it. */
+(window as unknown as Record<string, unknown>).__presetIds = async () => {
+  const { QUIZ_THEME_PRESETS } = await import('../core/quizThemes');
+  return QUIZ_THEME_PRESETS.map((p) => p.id);
+};
+
+/**
+ * Jump the way the STUDIO's preview jumps — `startAt`/`goTo`, not a private hook.
+ *
+ * Here because the results screen has to be readable in a browser for a run that is NOT
+ * complete: a report with unanswered questions in it has its own chip, its own colour and
+ * its own copy, and "0% correct" painted GREEN under "you answered everything correctly"
+ * is the exact defect the report was fixed for. jsdom cannot say what colour anything is.
+ */
+(window as unknown as Record<string, unknown>).__goTo = (screen: string, unitIndex = 0) => {
+  handle?.goTo({ unitIndex, screen: screen as never });
+  return true;
+};
+
 // ── the .quiz round trip, in a real browser ──────────────────────────────────
 //
 // WHY THIS CANNOT BE LEFT TO jsdom: the export path streams a real MP4 through fflate's Zip

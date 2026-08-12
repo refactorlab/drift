@@ -39,7 +39,14 @@ import {
 } from '../../core/quizCourse';
 import { OPTION_STYLES, OPTION_STYLE_INFO, ALL_QUESTION_LAYOUTS, LAYOUT_INFO } from '../../core/quizLayout';
 import { QUIZ_TRANSITIONS } from '../../core/quizMotion';
-import { contrastRatio } from '../../core/quizStyles';
+import {
+  applyQuizPreset,
+  findPreset,
+  matchesPreset,
+  themeContrastProblems,
+  type ContrastCheck,
+} from '../../core/quizThemes';
+import { ThemeGallery } from './ThemeGallery';
 import { IMPORT_FORMATS, parseQuestions, proposeMapping, sniffFormat, toQuizBank, unmappedQuizzes, type ImportResult, type QuizUnitMapping } from '../../core/quizImport';
 import { probeVideoFile, probeWarnings, convertToPlayable } from '../../core/mediaProbe';
 import { parseCaptions, parseChapters, chaptersToClips } from '../../core/captions';
@@ -1074,6 +1081,7 @@ function UnitEditor({
 // ── design step ─────────────────────────────────────────────────────────────
 
 const DESIGN_TABS = [
+  { id: 'theme', label: 'Theme' },
   { id: 'colours', label: 'Colours' },
   { id: 'motion', label: 'Motion' },
   { id: 'display', label: 'Display' },
@@ -1082,25 +1090,39 @@ const DESIGN_TABS = [
 type DesignTab = (typeof DESIGN_TABS)[number]['id'];
 
 function DesignStep({ course, onChange }: { course: QuizCourse; onChange: (course: QuizCourse) => void }) {
-  const [tab, setTab] = useState<DesignTab>('colours');
+  // THEME FIRST, and it is the default tab. Choosing a whole look is the design decision
+  // an author actually makes; individual colour pickers are the follow-up for the one in
+  // ten who has a brand guideline to match. It used to open on six colour inputs, which
+  // is a lot of work to arrive at something a preset would have given you outright.
+  const [tab, setTab] = useState<DesignTab>('theme');
   const theme = course.theme;
   const setTheme = (patch: Partial<typeof theme>) => onChange({ ...course, theme: { ...theme, ...patch } });
   const setMotion = (patch: Partial<typeof theme.motion>) => setTheme({ motion: { ...theme.motion, ...patch } });
 
-  // Contrast is REPORTED, not enforced: the author gets the measured ratio so they
-  // can see how close they are, which is more useful than a pass/fail badge.
-  const inkOnSurface = contrastRatio(theme.ink, theme.surface);
-  const brandOnSurface = contrastRatio(theme.brand, theme.surface);
+  const preset = findPreset(theme.presetId);
+  const onPreset = matchesPreset(theme);
+  const problems = themeContrastProblems(theme);
 
   return (
     <section className="pv-step">
       <h4 className="pv-step-title">
         Design
         <span className="pv-step-hint">
-          {LAYOUT_INFO[theme.layoutMode === 'auto' ? 'stack' : theme.layoutMode].label} · {OPTION_STYLE_INFO[theme.optionStyle].label}
+          {onPreset && preset ? preset.name : 'Custom'} · {OPTION_STYLE_INFO[theme.optionStyle].label}
         </span>
       </h4>
       <Tabs className="pg-seg" idPrefix="cq-design" label="Design" options={DESIGN_TABS} value={tab} onChange={setTab} />
+
+      {tab === 'theme' && (
+        <>
+          <ThemeGallery theme={theme} onPick={(id) => onChange({ ...course, theme: applyQuizPreset(theme, id) })} />
+          <p className="pv-note">
+            A theme sets the colours, the type, the corner shape, the answer style and how the course moves. Your logo, background picture
+            and text size are yours and are never changed by one — fine-tune anything on the <strong>Colours</strong> and{' '}
+            <strong>Motion</strong> tabs.
+          </p>
+        </>
+      )}
 
       {tab === 'colours' && (
         <div className="cq-grid2">
@@ -1159,11 +1181,12 @@ function DesignStep({ course, onChange }: { course: QuizCourse; onChange: (cours
               />
             </label>
           )}
-          <p className={`pv-note ${inkOnSurface < 4.5 || brandOnSurface < 3 ? 'cq-note-warn' : ''}`}>
-            Text on cards {inkOnSurface.toFixed(1)}:1 {inkOnSurface < 4.5 ? '— below the 4.5:1 minimum' : '✓'} · brand {brandOnSurface.toFixed(1)}:1
-          </p>
-          <button className="btn ghost" onClick={() => setTheme({ ...DEFAULT_THEME })}>
-            Reset colours
+          <ContrastReport theme={theme} problems={problems} />
+          <button
+            className="btn ghost"
+            onClick={() => setTheme(preset ? applyQuizPreset(theme, preset.id) : { ...DEFAULT_THEME })}
+          >
+            {preset ? `Back to ${preset.name}` : 'Reset colours'}
           </button>
         </div>
       )}
@@ -1298,6 +1321,42 @@ function DesignStep({ course, onChange }: { course: QuizCourse; onChange: (cours
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * The design check, as a list of what is SHORT rather than a pair of numbers.
+ *
+ * It used to print two ratios and leave the author to work out what they meant. Two
+ * problems with that: the ratios were measured against the raw surface rather than the
+ * card that actually renders (so they were optimistic), and they covered two of the eight
+ * pairs on the screen — the results chips, the button label and text on the bare backdrop
+ * were unchecked, and the chips are where every failure in this palette set turned out to
+ * be. So: measure all eight, say nothing when they pass, and when one does not, name the
+ * element, the ratio and the target.
+ */
+function ContrastReport({ theme, problems }: { theme: QuizCourse['theme']; problems: ContrastCheck[] }) {
+  if (!problems.length) {
+    return <p className="pv-note cq-contrast ok">Contrast ✓ — every text pair on the screen clears WCAG AA at this size.</p>;
+  }
+  return (
+    <div className="pv-note cq-contrast cq-note-warn">
+      <strong>
+        {problems.length} contrast {problems.length === 1 ? 'problem' : 'problems'}
+      </strong>
+      <ul>
+        {problems.map((p) => (
+          <li key={p.id}>
+            {p.label} — {p.ratio.toFixed(1)}:1, needs {p.min}:1 <span>({p.where})</span>
+          </li>
+        ))}
+      </ul>
+      <span className="cq-contrast-fix">
+        {findPreset(theme.presetId)
+          ? `The Theme tab’s presets all pass — “Back to ${findPreset(theme.presetId)!.name}” restores this one.`
+          : 'Every preset on the Theme tab passes.'}
+      </span>
+    </div>
   );
 }
 

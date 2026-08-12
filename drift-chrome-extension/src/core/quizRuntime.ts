@@ -38,6 +38,7 @@ import {
   optionTexts,
   resolveGating,
   resolveLook,
+  sameSubstance,
   t,
   unitEyebrow,
   type CourseTheme,
@@ -113,6 +114,17 @@ export interface QuestionScore {
   id: string;
   attempts: number;
   firstTry: boolean;
+  /**
+   * Did they END UP right?
+   *
+   * Recorded rather than inferred. It used to be neither: the results screen showed
+   * `completionScore` under the word "Correct", and completion counts a question as
+   * done the moment it CLOSES — including one the learner gave up on and had revealed.
+   * So a run could be reported as 100% "correct" having got nothing right, and — the
+   * way it was actually noticed — a run that got everything right could be reported as
+   * 0%, because nothing on the screen was reading correctness at all.
+   */
+  correct: boolean;
   msToAnswer: number;
   chosen: number[];
   rewatched: boolean;
@@ -124,7 +136,12 @@ export interface QuizScore {
    *  pass mark is applied to. Under a mastery gate everybody eventually reaches
    *  100% completion, which is exactly why this exists separately. */
   firstTryScore: number;
-  /** % of questions closed. ≈100 whenever `requireCorrect` is on. */
+  /** % answered correctly in the end, however many tries it took. THE headline
+   *  number, and the one the results screen labels "Correct". */
+  correctScore: number;
+  /** % of questions closed — answered or revealed. ≈100 whenever `requireCorrect`
+   *  is on, which is why it is NOT the headline: it says "they finished", not "they
+   *  knew it". */
   completionScore: number;
   attempts: number[];
   durationMs: number;
@@ -136,6 +153,17 @@ export interface UnitProgressSnapshot {
   watched: number;
   playedSegments: string;
   score: QuizScore | null;
+  /**
+   * The per-question state of a unit IN PROGRESS — answers given so far, before the
+   * unit's gate has been crossed and `score` exists.
+   *
+   * Without it a resume silently discarded work: `score` is only written when a unit
+   * COMPLETES, so somebody who answered four of five questions and came back the next
+   * day resumed with an empty answer state, and the unit was then scored — and
+   * recorded — as one question out of five. The report has to be able to say what
+   * actually happened, which means what actually happened has to survive a reload.
+   */
+  partial?: QuestionScore[];
 }
 
 export interface CourseProgress {
@@ -263,6 +291,8 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     chosen: number[];
     wrongPicks: Set<number>;
     closed: boolean;
+    /** Their answer was right (on whichever attempt closed it). */
+    correct: boolean;
     revealed: boolean;
     rewatched: boolean;
     startedAt: number;
@@ -336,12 +366,20 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     startedAt = restored.startedAt;
     attestedAt = restored.attestedAt;
     for (const u of restored.units) {
-      if (u.score) unitScores.set(u.unitId, u.score);
+      if (u.score) unitScores.set(u.unitId, normaliseScore(u.score));
       watched.set(u.unitId, { progress: u.watched, segments: new PlayedSegments(u.playedSegments) });
+      // Put the ANSWERS back, not just the totals. A resumed run then scores exactly
+      // like an uninterrupted one, and a question already answered comes back closed
+      // rather than asking for an answer it will not count.
+      for (const p of u.partial ?? u.score?.perQuestion ?? []) rehydrate(p);
     }
   } else if (opts.startAt) {
     unitIndex = clampInt(opts.startAt.unitIndex, 0, Math.max(0, course.units.length - 1));
-    questionIndex = Math.max(0, opts.startAt.questionIndex ?? 0);
+    // Clamped to the unit's own question count. An index past the end used to render
+    // "this section has no questions yet" over a unit that has some, and — worse — the
+    // gate then treated the unit as finished and scored every question as unattempted.
+    const count = course.units[unitIndex]?.quiz.questions.length ?? 0;
+    questionIndex = clampInt(opts.startAt.questionIndex ?? 0, 0, Math.max(0, count - 1));
     screen = opts.startAt.screen;
     // Preview jumps unlock what they land on; a learner's `startAt` does not exist.
     unlockedUnit = preview ? unitIndex : 0;
@@ -369,7 +407,9 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     },
     update(next) {
       if (destroyed) return;
+      const prev = course;
       course = next;
+      carryAnswersOver(prev, next);
       applyTokens();
       // The flag is set BEFORE scheduling, and it is a boolean rather than the frame id.
       // Storing the id would be a latent bug: if the callback runs before the assignment
@@ -451,10 +491,81 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
   function qState(q: Question): QState {
     let s = qStates.get(q.id);
     if (!s) {
-      s = { attempts: 0, chosen: [], wrongPicks: new Set(), closed: false, revealed: false, rewatched: false, startedAt: now(), msToAnswer: 0 };
+      s = blankState();
       qStates.set(q.id, s);
     }
     return s;
+  }
+
+  /**
+   * Follow the learner's answers across a question that changed IDENTITY but not
+   * substance.
+   *
+   * THE BUG THIS EXISTS FOR, in full, because it presented as arithmetic and was not:
+   * answer state is keyed by question id, and a studio edit that rebuilds a question
+   * object — a re-import, a regenerate, anything that runs the question through
+   * `newId('q')` again — hands the live runtime the same quiz with new keys. Every
+   * lookup then missed, so a run in which the learner answered everything correctly
+   * scored 0% correct, 0% first try, 0 attempts, and reported "0 tries" against a
+   * question they had just answered.
+   *
+   * The condition is deliberately strict: same unit, same position, and the same
+   * assessed substance (prompt, kind, options, right answer). That is not a guess about
+   * the author's intent — it is the same question, so the learner's answer to it still
+   * stands. Change any of the substance and the answer is NOT carried: they answered a
+   * different question, and the report says so (`reportChanged`).
+   */
+  function carryAnswersOver(prev: QuizCourse, next: QuizCourse): void {
+    if (prev === next || !qStates.size) return;
+    for (const unit of next.units) {
+      const before = prev.units.find((u) => u.id === unit.id);
+      if (!before) continue;
+      unit.quiz.questions.forEach((q, i) => {
+        const was = before.quiz.questions[i];
+        if (!was || was.id === q.id) return;
+        const carried = qStates.get(was.id);
+        if (!carried || qStates.has(q.id)) return;
+        if (!sameSubstance(was, q)) return;
+        qStates.set(q.id, carried);
+        qStates.delete(was.id);
+      });
+    }
+  }
+
+  /**
+   * A stored per-question score, back into working state.
+   *
+   * `wrongPicks` is deliberately not restored — the picks that were ruled out are a
+   * within-question convenience, and the record only keeps the answer that closed the
+   * question. Everything the REPORT reads is restored exactly.
+   */
+  function rehydrate(p: QuestionScore): void {
+    if (p.attempts <= 0) return;
+    const correct = typeof p.correct === 'boolean' ? p.correct : !p.revealed;
+    qStates.set(p.id, {
+      ...blankState(),
+      attempts: p.attempts,
+      chosen: p.chosen ?? [],
+      closed: correct || p.revealed,
+      correct,
+      revealed: p.revealed,
+      rewatched: p.rewatched,
+      msToAnswer: p.msToAnswer,
+    });
+  }
+
+  function blankState(): QState {
+    return {
+      attempts: 0,
+      chosen: [],
+      wrongPicks: new Set(),
+      closed: false,
+      correct: false,
+      revealed: false,
+      rewatched: false,
+      startedAt: now(),
+      msToAnswer: 0,
+    };
   }
 
   /**
@@ -466,6 +577,18 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
    */
   function advanceQuestion(): void {
     const list = questions();
+
+    // THE GATE DOES NOT DEPEND ON CSS.
+    //
+    // The control that calls this is `hidden` until the question closes, and for a while
+    // that was the only thing stopping anyone using it: an author `display` rule beats the
+    // UA's `[hidden]`, so the button was on screen throughout and one click skipped the
+    // question — unanswered, unscored, and past the mastery gate. The stylesheet is fixed
+    // too, but a rule in a stylesheet is the wrong place for a policy about whether
+    // somebody has answered. Asked and answered here, where the answer is known.
+    const current = list[questionIndex];
+    if (current && !qStates.get(current.id)?.closed) return;
+
     if (questionIndex < list.length - 1) {
       questionIndex += 1;
       go('quiz');
@@ -474,7 +597,7 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
 
     const unit = currentUnit();
     if (unit) {
-      const score = scoreUnit(list);
+      const score = scoreQuestions(list);
       unitScores.set(unit.id, score);
       emit({ t: 'quiz.complete', unitId: unit.id, result: score, at: now() });
       emit({ t: 'unit.complete', unitId: unit.id, index: unitIndex, at: now() });
@@ -505,32 +628,49 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     go('video');
   }
 
-  function scoreUnit(list: Question[]): QuizScore {
-    const per: QuestionScore[] = list.map((q) => {
-      const s = qStates.get(q.id);
-      return {
-        id: q.id,
-        attempts: s?.attempts ?? 0,
-        firstTry: (s?.attempts ?? 0) === 1 && !(s?.revealed ?? false),
-        msToAnswer: s?.msToAnswer ?? 0,
-        chosen: s?.chosen ?? [],
-        rewatched: s?.rewatched ?? false,
-        revealed: s?.revealed ?? false,
-      };
-    });
-    const closed = per.filter((p) => p.attempts > 0).length;
-    const firstTry = per.filter((p) => p.firstTry).length;
+  /**
+   * Score a list of questions from the LIVE answer state.
+   *
+   * Pure with respect to `qStates`: same states in, same score out, whenever it is
+   * called. That is what lets the gate and the results screen share one implementation
+   * instead of the results screen trusting a number computed minutes earlier against a
+   * question list that may since have changed under it.
+   */
+  function scoreQuestions(list: Question[]): QuizScore {
+    return scoreFromStates(list.map((q) => questionScore(q.id, qStates.get(q.id))));
+  }
+
+  function questionScore(id: string, s: QState | undefined): QuestionScore {
     return {
-      firstTryScore: list.length ? Math.round((firstTry / list.length) * 100) : 0,
-      completionScore: list.length ? Math.round((closed / list.length) * 100) : 0,
-      attempts: per.map((p) => p.attempts),
-      durationMs: per.reduce((n, p) => n + p.msToAnswer, 0),
-      perQuestion: per,
+      id,
+      attempts: s?.attempts ?? 0,
+      // Right, on the first go, unaided. All three clauses matter: `attempts === 1`
+      // alone counts a single wrong answer that was then revealed as a first-try win.
+      firstTry: (s?.attempts ?? 0) === 1 && Boolean(s?.correct) && !(s?.revealed ?? false),
+      correct: Boolean(s?.correct),
+      msToAnswer: s?.msToAnswer ?? 0,
+      chosen: s?.chosen ?? [],
+      rewatched: s?.rewatched ?? false,
+      revealed: s?.revealed ?? false,
     };
   }
 
-  function courseScore(): QuizScore {
-    return rollUpScores(course.units.map((u) => unitScores.get(u.id) ?? null));
+  /**
+   * One unit's score, RECONCILED.
+   *
+   * The live answer state is the truth whenever there is any — it is what the learner
+   * did, this run, to the questions that exist now. A stored score is the fallback for
+   * the one case where live state legitimately does not exist: a unit finished in an
+   * earlier session whose per-question detail predates `partial` (see
+   * `UnitProgressSnapshot`). Preferring live state over a stored number is the whole
+   * fix: a stale stored score is exactly how a completed unit came to be reported as
+   * 0%.
+   */
+  function unitScore(unit: CourseUnit): QuizScore {
+    const live = scoreQuestions(unit.quiz.questions);
+    if (live.perQuestion.some((p) => p.attempts > 0)) return live;
+    const stored = unitScores.get(unit.id);
+    return stored ? normaliseScore(stored) : live;
   }
 
   function snapshot(): CourseProgress {
@@ -547,6 +687,13 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
         watched: watched.get(u.id)?.progress ?? 0,
         playedSegments: watched.get(u.id)?.segments.serialise() ?? '',
         score: unitScores.get(u.id) ?? null,
+        // Every unit, complete or not — this is what makes a resume keep the answers
+        // somebody already gave. ANSWERED questions only: merely rendering a question
+        // creates its working state (see `qState`), and writing those would put rows
+        // with no answer in them into the record.
+        partial: u.quiz.questions
+          .filter((q) => (qStates.get(q.id)?.attempts ?? 0) > 0)
+          .map((q) => questionScore(q.id, qStates.get(q.id))),
       })),
     };
   }
@@ -1240,6 +1387,7 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
 
       if (right) {
         state.closed = true;
+        state.correct = true;
         pulse(true);
         hint.className = 'qz-hint ok';
         hint.textContent = state.attempts === 1 ? t(course, 'correctFirst') : t(course, 'correctAfter', { n: state.attempts });
@@ -1362,8 +1510,9 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     h2.tabIndex = -1;
     panel.append(h2);
 
-    const score = unit ? unitScores.get(unit.id) : undefined;
-    if (score) {
+    // From the live answer state, like the results screen — not from the stored number.
+    const score = unit ? unitScore(unit) : undefined;
+    if (score && score.perQuestion.length) {
       const first = score.perQuestion.filter((p) => p.firstTry).length;
       panel.append(el('p', 'upnext', t(course, 'unitFirstTry', { correct: first, total: score.perQuestion.length })));
     }
@@ -1390,7 +1539,8 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
   // ── results ────────────────────────────────────────────────────────────────
 
   function renderResults(): HTMLElement {
-    const total = courseScore();
+    const report = buildReport();
+    const total = report.score;
     const body = div('qz-body');
     const panel = div('qz-panel qz-results');
 
@@ -1402,17 +1552,27 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     h2.tabIndex = -1;
     panel.append(h2);
 
-    const questionTotal = course.units.reduce((n, u) => n + u.quiz.questions.length, 0);
-    const perfect = total.firstTryScore === 100;
-    panel.append(el('p', 'qz-sub', perfect ? t(course, 'resultsPerfect') : t(course, 'resultsGood', { total: questionTotal })));
+    // THE SUB-LINE SAYS WHAT THE NUMBERS SAY.
+    //
+    // It used to say "You answered all N questions correctly" for every run that was
+    // not a flawless one — including a run with nothing answered at all, printed
+    // directly above three zeros. Congratulating somebody on a score the screen is
+    // simultaneously reporting as 0% is how the whole screen stopped being believable.
+    panel.append(el('p', 'qz-sub', summaryLine(report)));
 
     const stats = div('qz-stats');
     stats.append(
-      stat(`${total.completionScore}%`, t(course, 'statCorrect')),
-      stat(`${total.firstTryScore}%`, t(course, 'statFirstTry')),
-      stat(String(total.attempts.reduce((n, a) => n + a, 0)), t(course, 'statAttempts')),
+      // CORRECT, not "closed". `completionScore` counts a question the learner gave up
+      // on and had revealed, so it was the wrong number to put under this word.
+      stat(`${total.correctScore}%`, t(course, 'statCorrect'), t(course, 'ofTotal', { n: report.correct, total: report.total })),
+      stat(`${total.firstTryScore}%`, t(course, 'statFirstTry'), t(course, 'ofTotal', { n: report.firstTry, total: report.total })),
+      stat(String(report.attemptsTotal), t(course, 'statAttempts')),
     );
     panel.append(stats);
+
+    // The preview is the only place a question can change identity mid-run (an author
+    // editing behind it), and silence there is what made this look like a scoring bug.
+    if (preview && report.orphans > 0) panel.append(el('p', 'qz-warn', t(course, 'reportChanged')));
 
     if (course.results.showAttemptBreakdown) {
       panel.append(el('p', 'qz-section-title', t(course, 'attemptsTitle')));
@@ -1420,48 +1580,46 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
       // Grouped BY UNIT. Because the pairing is 1:1, "which section did they
       // struggle with" is a lookup rather than a join — and it is the question a
       // trainer actually has.
-      course.units.forEach((unit, ui) => {
-        const score = unitScores.get(unit.id);
-        if (!score) return;
-        unit.quiz.questions.forEach((q, qi) => {
-          const per = score.perQuestion.find((p) => p.id === q.id);
-          const attempts = per?.attempts ?? 0;
-          const cls = attempts <= 1 ? 'g' : attempts === 2 ? 'a' : 'r';
-          const row = div('qz-brow');
-          row.append(
-            el('span', 'qn', `${ui + 1}.${qi + 1}`),
-            el('span', 'qt', q.prompt),
-            el('span', `qz-chip ${cls}`, attempts === 1 ? t(course, 'oneTry') : t(course, 'nTries', { n: attempts })),
-          );
-          bd.append(row);
-        });
-      });
+      for (const row of report.questions) {
+        const line = div('qz-brow');
+        line.append(
+          el('span', 'qn', row.number),
+          el('span', 'qt', row.question.prompt),
+          el('span', `qz-chip ${chipClass(row)}`, chipLabel(row)),
+        );
+        bd.append(line);
+      }
       panel.append(bd);
     }
 
     if (course.results.showReview) {
       panel.append(el('p', 'qz-section-title', t(course, 'reviewTitle')));
       const rev = div('qz-review');
-      let any = false;
-      course.units.forEach((unit, ui) => {
-        const score = unitScores.get(unit.id);
-        if (!score) return;
-        unit.quiz.questions.forEach((q, qi) => {
-          const per = score.perQuestion.find((p) => p.id === q.id);
-          if (!per || per.attempts <= 1) return;
-          any = true;
-          const card = div('qz-rev');
-          card.append(el('p', 'q', `${ui + 1}.${qi + 1} ${q.prompt}`));
-          const texts = optionTexts(q, course);
-          const right = correctIndices(q).map((i) => texts[i]).join(', ');
-          const line = el('p', 'a', `${t(course, 'correctAnswerIs')} — `);
-          line.append(el('b', '', right));
-          card.append(line);
-          if (q.explanation) card.append(el('p', 'a', q.explanation));
-          rev.append(card);
-        });
-      });
-      if (!any) rev.append(el('div', 'qz-perfect', t(course, 'reviewPerfect')));
+      // EVERYTHING THEY DID NOT GET RIGHT FIRST TIME — which is what "questions you
+      // found tricky" means. The old test was `attempts > 1`, so a question answered
+      // wrongly once and then revealed (attempts === 1) was left out of the review
+      // precisely because the learner never worked it out.
+      const tricky = report.questions.filter((r) => r.outcome !== 'first-try');
+      for (const row of tricky) {
+        const card = div('qz-rev');
+        card.append(el('p', 'q', `${row.number} ${row.question.prompt}`));
+        // THE ANSWER IS ONLY REPEATED TO SOMEBODY WHO HAS ALREADY SEEN IT. Every
+        // outcome except `unattempted` ends with the right option marked on the question
+        // itself (`markCorrectOption`), so the review is a reminder. For a question
+        // never attempted it would be a giveaway — and `allowReplay` means there may
+        // well be another run after this screen.
+        if (row.outcome !== 'unattempted') {
+          const texts = optionTexts(row.question, course);
+          const right = correctIndices(row.question).map((i) => texts[i]).join(', ');
+          const answer = el('p', 'a', `${t(course, 'correctAnswerIs')} — `);
+          answer.append(el('b', '', right));
+          card.append(answer);
+        }
+        card.append(el('p', 'a why', outcomeNote(row)));
+        if (row.question.explanation && row.outcome !== 'unattempted') card.append(el('p', 'a', row.question.explanation));
+        rev.append(card);
+      }
+      if (!tricky.length) rev.append(el('div', 'qz-perfect', t(course, 'reviewPerfect')));
       panel.append(rev);
     }
 
@@ -1548,10 +1706,129 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
     return body;
   }
 
-  function stat(value: string, label: string): HTMLElement {
+  function stat(value: string, label: string, detail?: string): HTMLElement {
     const s = div('qz-stat');
     s.append(el('b', '', value), el('small', '', label));
+    // The COUNT behind the percentage. "100%" with no denominator is unfalsifiable —
+    // 1 of 1 and 40 of 40 read identically — and a percentage with nothing behind it is
+    // exactly the shape this screen's numbers failed in.
+    if (detail) s.append(el('span', 'qz-stat-detail', detail));
     return s;
+  }
+
+  // ── the report ─────────────────────────────────────────────────────────────
+  //
+  // ONE derivation, feeding every number the results screen shows.
+  //
+  // The old screen read three different sources — a roll-up of per-unit scores for the
+  // percentages, the per-unit score map for the breakdown, and the course object for
+  // the totals — so they could disagree, and they did: a completed run displayed 0% /
+  // 0% / 0 attempts beside a question row that said "0 tries", under the sentence "you
+  // answered all 1 questions correctly". Every one of those numbers now comes from the
+  // same walk over the same state, so a disagreement is not expressible.
+
+  interface ReportRow {
+    /** "2.3" — unit index, question index, both 1-based. */
+    number: string;
+    question: Question;
+    score: QuestionScore;
+    outcome: 'first-try' | 'retried' | 'revealed' | 'wrong' | 'unattempted';
+  }
+
+  interface CourseReport {
+    questions: ReportRow[];
+    /** Questions in the course NOW. The denominator of everything below. */
+    total: number;
+    answered: number;
+    correct: number;
+    firstTry: number;
+    attemptsTotal: number;
+    /** Answers held for questions that no longer exist — see `reportChanged`. */
+    orphans: number;
+    /** The percentages — derived from `questions` and nothing else, so a tile cannot
+     *  disagree with the rows printed underneath it. */
+    score: QuizScore;
+  }
+
+  function buildReport(): CourseReport {
+    const questions: ReportRow[] = [];
+    const counted = new Set<string>();
+
+    course.units.forEach((unit, ui) => {
+      const score = unitScore(unit);
+      unit.quiz.questions.forEach((q, qi) => {
+        const per = score.perQuestion.find((p) => p.id === q.id) ?? questionScore(q.id, qStates.get(q.id));
+        counted.add(q.id);
+        questions.push({ number: `${ui + 1}.${qi + 1}`, question: q, score: per, outcome: outcomeOf(per) });
+      });
+    });
+
+    // Answers whose question is no longer in the course. They are NOT scored — the
+    // learner answered something that is not being asked any more — but they are the
+    // difference between a report with a gap in it and a report that is simply wrong,
+    // so the screen gets to say which one it is.
+    let orphans = 0;
+    for (const [id, s] of qStates) if (s.attempts > 0 && !counted.has(id)) orphans += 1;
+
+    return {
+      questions,
+      total: questions.length,
+      answered: questions.filter((r) => r.score.attempts > 0).length,
+      correct: questions.filter((r) => r.score.correct).length,
+      firstTry: questions.filter((r) => r.score.firstTry).length,
+      attemptsTotal: questions.reduce((n, r) => n + r.score.attempts, 0),
+      orphans,
+      score: scoreFromStates(questions.map((r) => r.score)),
+    };
+  }
+
+  function outcomeOf(p: QuestionScore): ReportRow['outcome'] {
+    if (p.attempts === 0) return 'unattempted';
+    if (p.firstTry) return 'first-try';
+    if (p.correct) return 'retried';
+    return p.revealed ? 'revealed' : 'wrong';
+  }
+
+  function summaryLine(report: CourseReport): string {
+    if (!report.answered) return t(course, 'resultsNone', { total: report.total });
+    if (report.firstTry === report.total) return t(course, 'resultsPerfect');
+    if (report.correct === report.total) return t(course, 'resultsGood', { total: report.total });
+    return t(course, 'resultsPartial', { correct: report.correct, total: report.total });
+  }
+
+  /** Green only for right. An unattempted question used to be chipped green (the class
+   *  was chosen by `attempts <= 1`), which read as a pass. */
+  function chipClass(row: ReportRow): string {
+    switch (row.outcome) {
+      case 'first-try':
+        return 'g';
+      case 'retried':
+        return row.score.attempts === 2 ? 'a' : 'r';
+      default:
+        return 'r';
+    }
+  }
+
+  function chipLabel(row: ReportRow): string {
+    if (row.outcome === 'unattempted') return t(course, 'notAttempted');
+    if (row.outcome === 'revealed') return t(course, 'chipRevealed');
+    if (row.outcome === 'wrong') return t(course, 'chipWrong');
+    return row.score.attempts === 1 ? t(course, 'oneTry') : t(course, 'nTries', { n: row.score.attempts });
+  }
+
+  function outcomeNote(row: ReportRow): string {
+    switch (row.outcome) {
+      case 'retried':
+        return t(course, 'noteRetried', { n: row.score.attempts });
+      case 'revealed':
+        return t(course, 'noteRevealed');
+      case 'wrong':
+        return t(course, 'noteWrong');
+      case 'unattempted':
+        return t(course, 'noteUnattempted');
+      default:
+        return '';
+    }
   }
 
   // ── feedback + a11y plumbing ──────────────────────────────────────────────
@@ -1633,25 +1910,67 @@ export function mountCourse(root: HTMLElement, opts: QuizRuntimeOptions): Course
 /**
  * The whole-course roll-up, from per-unit scores.
  *
- * AVERAGED OVER UNITS, not over questions, so a 20-question section does not drown
- * out a 4-question one — each section is a thing the learner either knows or does
- * not, and they count equally.
+ * OVER QUESTIONS, not averaged over units — and that is a deliberate change from what
+ * this used to do. Averaging the per-unit percentages has a real argument behind it (a
+ * 20-question section should not drown out a 4-question one), but it produces a headline
+ * the learner cannot check: a course with a 1-question section and a 4-question one
+ * shows "63% correct" directly above five rows of which two say they were right. A score
+ * that disagrees with the evidence printed underneath it is not believed, and this screen
+ * has already been through that. Two correct out of five reads as 40%, so it says 40%.
  *
- * Exported because the player page needs the same number for the record it writes.
- * It used to compute its own copy; two implementations of "the score" is how a
- * results screen and a compliance record end up disagreeing.
+ * If per-section weighting is wanted back, it belongs in the report as a per-section
+ * figure beside the questions it covers — not as the one number at the top.
+ *
+ * Exported because the player page needs the same number for the record it writes. It
+ * used to compute its own copy; two implementations of "the score" is how a results
+ * screen and a compliance record end up disagreeing.
  */
 export function rollUpScores(scores: Array<QuizScore | null>): QuizScore {
-  const present = scores.filter((s): s is QuizScore => Boolean(s));
-  if (!present.length) return { firstTryScore: 0, completionScore: 0, attempts: [], durationMs: 0, perQuestion: [] };
-  const avg = (pick: (s: QuizScore) => number) => Math.round(present.reduce((n, s) => n + pick(s), 0) / present.length);
+  const present = scores.filter((s): s is QuizScore => Boolean(s)).map(normaliseScore);
+  if (!present.length) return emptyScore();
   return {
-    firstTryScore: avg((s) => s.firstTryScore),
-    completionScore: avg((s) => s.completionScore),
-    attempts: present.flatMap((s) => s.attempts),
+    ...scoreFromStates(present.flatMap((s) => s.perQuestion)),
     durationMs: present.reduce((n, s) => n + s.durationMs, 0),
-    perQuestion: present.flatMap((s) => s.perQuestion),
   };
+}
+
+export function emptyScore(): QuizScore {
+  return { firstTryScore: 0, correctScore: 0, completionScore: 0, attempts: [], durationMs: 0, perQuestion: [] };
+}
+
+/**
+ * The three percentages, DERIVED from the per-question detail.
+ *
+ * One function so the three numbers on the results screen, the number on the unit beat,
+ * and the number in the compliance record cannot disagree — every one of them comes
+ * through here. Anything reported has a per-question row behind it; anything without a
+ * row is not reported.
+ */
+export function scoreFromStates(per: QuestionScore[]): QuizScore {
+  const pct = (n: number) => (per.length ? Math.round((n / per.length) * 100) : 0);
+  return {
+    firstTryScore: pct(per.filter((p) => p.firstTry).length),
+    correctScore: pct(per.filter((p) => p.correct).length),
+    completionScore: pct(per.filter((p) => p.attempts > 0).length),
+    attempts: per.map((p) => p.attempts),
+    durationMs: per.reduce((n, p) => n + p.msToAnswer, 0),
+    perQuestion: per,
+  };
+}
+
+/**
+ * Fill in what a score stored by an older build does not carry.
+ *
+ * `correct` and `correctScore` are newer than the records already sitting in
+ * `chrome.storage` and in exported packages. For a question closed WITHOUT being
+ * revealed, correctness is recoverable: the runtime has only ever closed a question on
+ * a right answer or on a reveal. Recomputing rather than defaulting to `false` is what
+ * stops the upgrade from retroactively zeroing somebody's completed training.
+ */
+export function normaliseScore(score: QuizScore): QuizScore {
+  if (typeof score.correctScore === 'number' && score.perQuestion.every((p) => typeof p.correct === 'boolean')) return score;
+  const per = score.perQuestion.map((p) => ({ ...p, correct: typeof p.correct === 'boolean' ? p.correct : p.attempts > 0 && !p.revealed }));
+  return { ...scoreFromStates(per), durationMs: score.durationMs };
 }
 
 // ── played segments (xAPI Video Profile) ─────────────────────────────────────

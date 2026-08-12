@@ -388,6 +388,16 @@ export interface CourseTheme {
   surface: string;
   success: string;
   danger: string;
+  /**
+   * The THIRD state — "you got there, but it took a few goes". The results screen's
+   * two-tries chip, and anything else that is neither right nor wrong.
+   *
+   * Optional because it postdates the courses already saved; `quizStyles` derives an
+   * amber from the palette when it is absent. It exists at all because the chip used to
+   * be a hardcoded `#F59E0B` / `#B45309` pair, which is invisible on a dark palette —
+   * the sort of thing that only surfaces the moment somebody ships a dark theme.
+   */
+  warning?: string;
   backdrop: BackdropSpec;
   /** System-safe stacks only: an exported course usually runs from file:// or an
    *  offline LMS, where a remote font either fails or hangs. */
@@ -453,8 +463,18 @@ export const DEFAULT_DISPLAY: DisplaySpec = {
   showTimeRemaining: false,
 };
 
-/** The reference prototype's palette, promoted to data. Its token names are kept
- *  so the exported CSS stays legible to whoever inherits it. */
+/**
+ * The reference prototype's palette, promoted to data. Its token names are kept so the
+ * exported CSS stays legible to whoever inherits it.
+ *
+ * It is also the `flamingo` entry of {@link QUIZ_THEME_PRESETS}, and a test asserts the
+ * two agree — kept as a literal here rather than imported from the catalogue because the
+ * catalogue's types come from this file, and a value import back would close the cycle.
+ *
+ * `success` and `danger` are a step darker than the prototype's (#16A34A / #E11D48). Those
+ * are drawn as TEXT on a 14% wash of themselves in the results chips, where they measured
+ * 3.8:1 — under AA for 13px bold. Nothing about the tick or the ring changes perceptibly.
+ */
 export const DEFAULT_THEME: CourseTheme = {
   presetId: 'flamingo',
   brand: '#D6006E',
@@ -462,8 +482,9 @@ export const DEFAULT_THEME: CourseTheme = {
   ink: '#141414',
   inkSoft: '#55505A',
   surface: '#FFFFFF',
-  success: '#16A34A',
-  danger: '#E11D48',
+  success: '#166534',
+  danger: '#BE123C',
+  warning: '#92400E',
   backdrop: { stops: ['#F8D8E7', '#F5E3EE', '#F2ECF1'], highlight: true },
   fontStack: '"Helvetica Neue", "HelveticaNeue", Helvetica, Arial, "Segoe UI", Roboto, sans-serif',
   radius: 18,
@@ -620,12 +641,25 @@ export const DEFAULT_L10N: Record<string, string> = {
   resultsTitle: 'Training complete',
   resultsPerfect: 'Flawless run — you answered every question correctly on the first try.',
   resultsGood: 'You answered all {total} questions correctly. Here is how it went.',
+  // The two lines the screen had no way to say, so it said `resultsGood` instead —
+  // claiming a perfect score over a report of zeros. See `summaryLine`.
+  resultsPartial: 'You answered {correct} of {total} questions correctly. Here is how it went.',
+  resultsNone: 'No answers recorded yet — none of the {total} questions has been answered.',
   statCorrect: 'Correct',
   statFirstTry: 'First try',
   statAttempts: 'Total attempts',
+  ofTotal: '{n} of {total}',
   attemptsTitle: 'Attempts per question',
   reviewTitle: 'Review — questions you found tricky',
   reviewPerfect: 'Perfect run — nothing to review.',
+  notAttempted: 'Not attempted',
+  chipRevealed: 'Answer shown',
+  chipWrong: 'Not answered correctly',
+  noteRetried: 'You got this one on try {n}.',
+  noteRevealed: 'The answer was shown to you after your attempts ran out.',
+  noteWrong: 'Your last answer to this one was not correct.',
+  noteUnattempted: 'This question was not answered.',
+  reportChanged: 'The quiz was edited while this run was in progress, so earlier answers no longer match the questions below.',
   correctAnswerIs: 'Correct answer',
   downloadRecord: 'Download my record',
   attestLabel: 'I confirm I watched the training and answered the questions myself.',
@@ -1012,6 +1046,25 @@ export function isCorrectAnswer(q: Question, chosen: number[]): boolean {
   if (chosen.length !== want.length) return false;
   const got = [...chosen].sort((a, b) => a - b);
   return want.every((v, i) => got[i] === v);
+}
+
+/**
+ * Are these the SAME QUESTION as far as an answer is concerned?
+ *
+ * Identity (`id`) is deliberately not part of it — this is the test for "the object was
+ * rebuilt but nothing a learner could notice changed", which is what a re-import or a
+ * regenerate does. Everything the learner reads and everything that decides whether
+ * they were right is compared; nothing else is (a cue, a layout hint or an explanation
+ * can change without invalidating an answer).
+ */
+export function sameSubstance(a: Question, b: Question): boolean {
+  if (a.kind !== b.kind || a.prompt !== b.prompt) return false;
+  const optsA = a.kind === 'true-false' ? [] : a.options;
+  const optsB = b.kind === 'true-false' ? [] : b.options;
+  if (optsA.length !== optsB.length || optsA.some((o, i) => o !== optsB[i])) return false;
+  const rightA = correctIndices(a);
+  const rightB = correctIndices(b);
+  return rightA.length === rightB.length && rightA.every((v, i) => v === rightB[i]);
 }
 
 // ── counts & labels ──────────────────────────────────────────────────────────

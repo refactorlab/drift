@@ -20,7 +20,7 @@
 // src/permission/index.html — CRXJS cannot discover a page no manifest field points
 // at, and this one is opened at runtime via chrome.tabs.create.
 
-import { mountCourse, rollUpScores, type CourseProgress, type QuizScore } from '../core/quizRuntime';
+import { mountCourse, rollUpScores, scoreFromStates, type CourseProgress, type QuizScore } from '../core/quizRuntime';
 import { newCourse, readiness, type QuizCourse } from '../core/quizCourse';
 import { createExtensionAdapter } from '../app/course/playback';
 import { getDraft, openCourse, putRecord } from '../state/courseStore';
@@ -161,11 +161,17 @@ async function recordAttempt(course: QuizCourse, progress: CourseProgress): Prom
   });
 }
 
-/** The course score, from the RUNTIME's own roll-up — not a second implementation.
- *  Two versions of "the score" is how a results screen and a compliance record end
- *  up disagreeing about whether somebody passed. */
+/**
+ * The course score, from the RUNTIME's own roll-up — not a second implementation.
+ * Two versions of "the score" is how a results screen and a compliance record end up
+ * disagreeing about whether somebody passed.
+ *
+ * `partial` is the fallback for a unit with answers but no `score`: the score is only
+ * written when a unit's gate is crossed, so a record written over an unfinished unit
+ * used to drop those answers entirely rather than count them.
+ */
 function rollUp(progress: CourseProgress): QuizScore {
-  return rollUpScores(progress.units.map((u) => u.score));
+  return rollUpScores(progress.units.map((u) => u.score ?? (u.partial?.length ? scoreFromStates(u.partial) : null)));
 }
 
 /**
@@ -182,7 +188,13 @@ async function downloadRecord(course: QuizCourse, progress: CourseProgress, scor
     finishedAt: new Date().toISOString(),
     attestedAt: progress.attestedAt ? new Date(progress.attestedAt).toISOString() : null,
     firstTryScore: score.firstTryScore,
+    // The number the results screen puts under "Correct". Absent from the record until
+    // now, which meant the learner's copy and the screen they were looking at reported
+    // different things — completion, not correctness.
+    correctScore: score.correctScore,
     completionScore: score.completionScore,
+    questionsCorrect: score.perQuestion.filter((q) => q.correct).length,
+    questionsTotal: score.perQuestion.length,
     passMark: course.gating.passMark,
     passed: score.firstTryScore >= course.gating.passMark,
     units: course.units.map((unit, i) => {
@@ -193,12 +205,17 @@ async function downloadRecord(course: QuizCourse, progress: CourseProgress, scor
         watchedFraction: Math.round((snap?.watched ?? 0) * 100) / 100,
         playedSegments: snap?.playedSegments ?? '',
         firstTryScore: snap?.score?.firstTryScore ?? null,
-        questions: (snap?.score?.perQuestion ?? []).map((q) => {
+        correctScore: snap?.score?.correctScore ?? null,
+        // `partial` when the unit was left unfinished, so the record covers what the
+        // learner actually did rather than only what they completed.
+        questions: (snap?.score?.perQuestion ?? snap?.partial ?? []).map((q) => {
           const question = unit.quiz.questions.find((x) => x.id === q.id);
           return {
             prompt: question?.prompt ?? q.id,
             attempts: q.attempts,
+            correct: q.correct,
             firstTry: q.firstTry,
+            revealed: q.revealed,
             rewatched: q.rewatched,
             secondsToAnswer: Math.round(q.msToAnswer / 100) / 10,
           };

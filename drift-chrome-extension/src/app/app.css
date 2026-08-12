@@ -6737,6 +6737,47 @@ html[data-theme='dark'] .pg .pg-seg::before {
 .pg .cq-grid2 > .pv-note, .pg .cq-grid2 > button { grid-column: 1 / -1; }
 .pg .cq-note-warn { color: #d29922; }
 
+/* ── the theme gallery ────────────────────────────────────────────────────────
+   Twenty-five tiles, each painted with the course runtime's OWN tokens (see
+   ThemeGallery.tsx) — so every colour below is a `var(--qz-*)` the tile sets on
+   itself, and this block contributes shape and layout only. A literal colour in
+   here would be a tile lying about a theme. */
+/* --space-5 between families, not --space-3: at the smaller gap the next family's
+   heading sat directly on the previous row's tile names, so "Deep" read as a label for
+   the Bright tiles above it. Seen in a screenshot; a grid of grids needs the group
+   separation to beat the internal one by a clear margin. */
+.pg .cq-themes { display: flex; flex-direction: column; gap: var(--space-5); margin-top: var(--space-2); }
+.pg .cq-theme-familyname { margin: 0 0 var(--space-2); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--drift-fg); }
+.pg .cq-theme-familyname span { margin-left: 8px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--drift-fg-muted); }
+/* auto-fill, so the grid reflows from four-up in a wide panel to two-up in a narrow
+   one without a breakpoint — the studio is resizable and the side panel is 400px. */
+.pg .cq-theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.pg .cq-theme { display: flex; flex-direction: column; gap: 5px; padding: 0; background: none; border: 0; cursor: pointer; text-align: left; border-radius: 10px; }
+.pg .cq-theme:focus-visible { outline: 2px solid var(--drift-accent); outline-offset: 3px; }
+.pg .cq-theme-name { font-size: 11px; font-weight: 600; color: var(--drift-fg-muted); padding-left: 2px; }
+.pg .cq-theme.on .cq-theme-name { color: var(--drift-fg); }
+/* The selected ring is drawn OUTSIDE the art (a box-shadow, not a border) so no tile
+   ever changes size on selection — a grid that reflows when you click it is a grid
+   you lose your place in. */
+.pg .cq-theme-art { position: relative; display: block; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden; background: var(--qz-backdrop); font-family: var(--qz-font); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%); transition: box-shadow 140ms ease, transform 140ms ease; }
+.pg .cq-theme:hover .cq-theme-art { transform: translateY(-1px); }
+.pg .cq-theme.on .cq-theme-art { box-shadow: 0 0 0 2px var(--drift-accent), 0 4px 14px rgb(0 0 0 / 22%); }
+.pg .cq-theme-card { position: absolute; inset: 14% 10% 26%; padding: 8%; border-radius: calc(var(--qz-radius-sm) * .5); background: var(--qz-card); box-shadow: inset 0 0 0 1px var(--qz-line); display: flex; flex-direction: column; gap: 7%; }
+.pg .cq-theme-line { display: block; height: 13%; min-height: 3px; width: 74%; border-radius: 999px; background: var(--qz-ink); opacity: .85; }
+.pg .cq-theme-opt { display: flex; align-items: center; gap: 5%; height: 22%; padding: 0 6%; border-radius: calc(var(--qz-radius-sm) * .4); box-shadow: inset 0 0 0 1px var(--qz-line); }
+.pg .cq-theme-opt.on { background: var(--qz-brand-tint); box-shadow: inset 0 0 0 1px var(--qz-brand); }
+.pg .cq-theme-opt i { font-style: normal; font-size: 7px; font-weight: 700; line-height: 1; color: var(--qz-ink-soft); }
+.pg .cq-theme-opt.on i { color: var(--qz-brand); }
+.pg .cq-theme-opt em { display: block; flex: 1; height: 2px; border-radius: 999px; background: var(--qz-ink-soft); opacity: .55; }
+.pg .cq-theme-cta { position: absolute; left: 10%; bottom: 8%; width: 34%; height: 11%; border-radius: 999px; background: var(--qz-brand); }
+.pg .cq-theme-custom { margin-top: 0; }
+
+/* The design check. A list when something is short, one quiet line when nothing is. */
+.pg .cq-contrast ul { margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
+.pg .cq-contrast li span { color: var(--drift-fg-muted); }
+.pg .cq-contrast.ok { color: var(--drift-fg-muted); }
+.pg .cq-contrast-fix { display: block; margin-top: 5px; color: var(--drift-fg-muted); }
+
 /* ── preview ──────────────────────────────────────────────────────────────────
    `cq-` and not `pv-`: the Design Studio ALREADY has a `.pv-preview-stage` (the
    logo-placement thumbnail) pinned at `width: 280px`, and this block inherited it —
